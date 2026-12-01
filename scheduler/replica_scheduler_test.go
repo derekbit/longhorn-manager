@@ -5,11 +5,15 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/cockroachdb/errors"
+
 	. "gopkg.in/check.v1"
 
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/util/uuid"
 	"k8s.io/client-go/kubernetes/fake"
 	"k8s.io/client-go/tools/cache"
@@ -17,7 +21,11 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	apiextensionsfake "k8s.io/apiextensions-apiserver/pkg/client/clientset/clientset/fake"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	clienttesting "k8s.io/client-go/testing"
+
+	"github.com/longhorn/go-common-libs/multierr"
 
 	"github.com/longhorn/longhorn-manager/datastore"
 	"github.com/longhorn/longhorn-manager/types"
@@ -1374,7 +1382,8 @@ func (s *TestSuite) TestReplicaScheduler(c *C) {
 			err = rIndexer.Add(r)
 			c.Assert(err, IsNil)
 
-			sr, errs := s.ScheduleReplica(r, tc.allReplicas, volume)
+			sr, errs, err := s.ScheduleReplica(r, tc.allReplicas, volume)
+			c.Assert(err, IsNil)
 			if tc.err {
 				// TODO:
 				c.Assert(len(errs), Not(Equals), 0)
@@ -2034,29 +2043,30 @@ func (s *TestSuite) TestScheduleReplicaToDiskOnLocalNode(c *C) {
 	diskCandidates["disk3"] = &Disk{NodeID: TestNode3, DiskSpec: longhorn.DiskSpec{}, DiskStatus: &longhorn.DiskStatus{}}
 
 	// Case 1: Volume not attached, skip scheduling
-	rs.scheduleReplicaToDiskOnLocalNode(replica1, replicas, volume, diskCandidates)
-	c.Assert(replica1.Spec.NodeID, Equals, "")
+	c.Assert(rs.getDiskCandidatesOnLocalNode(replica1, replicas, volume, diskCandidates), HasLen, 0)
 
 	// Case 2: Volume attached but no disks available on local node
 	volume.Spec.NodeID = TestNode1
-	rs.scheduleReplicaToDiskOnLocalNode(replica1, replicas, volume, diskCandidates)
-	c.Assert(replica1.Spec.NodeID, Equals, "")
+	c.Assert(rs.getDiskCandidatesOnLocalNode(replica1, replicas, volume, diskCandidates), HasLen, 0)
 
 	// Case 3: Schedule to available local disk
 	diskCandidates["disk1"] = &Disk{NodeID: TestNode1, DiskSpec: longhorn.DiskSpec{}, DiskStatus: &longhorn.DiskStatus{StorageAvailable: TestVolumeSize}}
-	rs.scheduleReplicaToDiskOnLocalNode(replica1, replicas, volume, diskCandidates)
+	localCandidates := rs.getDiskCandidatesOnLocalNode(replica1, replicas, volume, diskCandidates)
+	c.Assert(localCandidates, HasLen, 1)
+	c.Assert(localCandidates["disk1"], NotNil)
+	rs.assignReplicaToDisk(replica1, localCandidates["disk1"])
 	c.Assert(replica1.Spec.NodeID, Equals, TestNode1)
 
 	// Case 4: Another replica (replica2) should not be scheduled to the local node
 	// because there is already a healthy replica (replica1) on that node.
-	rs.scheduleReplicaToDiskOnLocalNode(replica2, replicas, volume, diskCandidates)
-	c.Assert(replica2.Spec.NodeID, Equals, "")
+	c.Assert(rs.getDiskCandidatesOnLocalNode(replica2, replicas, volume, diskCandidates), HasLen, 0)
 
 	// Case 5: replica1 is marked as failed. In this case, replica2 is allowed to be
 	// scheduled to the local node.
 	replica1.Spec.FailedAt = getTestNow().String()
-	rs.scheduleReplicaToDiskOnLocalNode(replica2, replicas, volume, diskCandidates)
-	c.Assert(replica2.Spec.NodeID, Equals, TestNode1)
+	localCandidates = rs.getDiskCandidatesOnLocalNode(replica2, replicas, volume, diskCandidates)
+	c.Assert(localCandidates, HasLen, 1)
+	c.Assert(localCandidates["disk1"], NotNil)
 }
 
 func (s *TestSuite) TestGetDiskWithMostBalanceScore(c *C) {
@@ -2986,5 +2996,866 @@ func (s *TestSuite) TestLinkedCloneScheduler(c *C) {
 			Commentf("expected no candidates when strict anti-affinity blocks the only available node"))
 		c.Assert(len(errs7), Equals, 0,
 			Commentf("expected no scheduling error — strict anti-affinity silently skips used nodes"))
+	}
+}
+
+const (
+	reservationTestGi       = int64(1024 * 1024 * 1024)
+	reservationTestDiskSize = 50 * reservationTestGi
+	reservationTestRepSize  = 30 * reservationTestGi
+)
+
+type reservationTestEnv struct {
+	kubeClient *fake.Clientset
+	lhClient   *lhfake.Clientset
+
+	objects  []runtime.Object
+	settings map[types.SettingName]string
+
+	nodeIndexersLock sync.Mutex
+	nodeIndexers     []cache.Indexer
+}
+
+// addNodeOptimisticLockReactor makes Node updates of the fake clientset behave
+// like the API server: an update based on a stale resourceVersion fails with
+// a conflict, and every successful update advances the resourceVersion. A
+// successful update is also pushed to the Node caches of all schedulers, like
+// an informer would do.
+func (env *reservationTestEnv) addNodeOptimisticLockReactor() {
+	gvr := longhorn.SchemeGroupVersion.WithResource("nodes")
+	env.lhClient.PrependReactor("update", "nodes", func(action clienttesting.Action) (bool, runtime.Object, error) {
+		node := action.(clienttesting.UpdateAction).GetObject().(*longhorn.Node).DeepCopy()
+		obj, err := env.lhClient.Tracker().Get(gvr, action.GetNamespace(), node.Name)
+		if err != nil {
+			return true, nil, err
+		}
+		current := obj.(*longhorn.Node)
+		if node.ResourceVersion != current.ResourceVersion {
+			return true, nil, apierrors.NewConflict(gvr.GroupResource(), node.Name, fmt.Errorf("stale resourceVersion %q", node.ResourceVersion))
+		}
+		rv, _ := strconv.ParseInt(current.ResourceVersion, 10, 64)
+		node.ResourceVersion = strconv.FormatInt(rv+1, 10)
+		if err := env.lhClient.Tracker().Update(gvr, node, action.GetNamespace()); err != nil {
+			return true, nil, err
+		}
+		env.syncNodeCaches(node)
+		return true, node.DeepCopy(), nil
+	})
+}
+
+func (env *reservationTestEnv) syncNodeCaches(node *longhorn.Node) {
+	env.nodeIndexersLock.Lock()
+	defer env.nodeIndexersLock.Unlock()
+	for _, indexer := range env.nodeIndexers {
+		_ = indexer.Update(node.DeepCopy())
+	}
+}
+
+func newReservationTestNode(name, zone string, diskCount int) *longhorn.Node {
+	node := newNode(name, TestNamespace, zone, true, longhorn.ConditionStatusTrue)
+	node.Spec.Disks = map[string]longhorn.DiskSpec{}
+	node.Status.DiskStatus = map[string]*longhorn.DiskStatus{}
+	for i := 1; i <= diskCount; i++ {
+		diskID := getDiskID(name, strconv.Itoa(i))
+		node.Spec.Disks[diskID] = newDisk(TestDefaultDataPath+strconv.Itoa(i), true, 0)
+		node.Status.DiskStatus[diskID] = &longhorn.DiskStatus{
+			StorageAvailable: reservationTestDiskSize,
+			StorageMaximum:   reservationTestDiskSize,
+			Conditions: []longhorn.Condition{
+				newCondition(longhorn.DiskConditionTypeSchedulable, longhorn.ConditionStatusTrue),
+			},
+			DiskUUID: diskID,
+			Type:     longhorn.DiskTypeFilesystem,
+		}
+	}
+	return node
+}
+
+// newReservationTestEnv creates the given nodes and their dependencies in the
+// fake API. Schedulers created by newScheduler get their own cache.
+func newReservationTestEnv(c *C, nodes []*longhorn.Node, settings map[types.SettingName]string) *reservationTestEnv {
+	env := &reservationTestEnv{
+		kubeClient: fake.NewSimpleClientset(),   // nolint: staticcheck
+		lhClient:   lhfake.NewSimpleClientset(), // nolint: staticcheck
+		settings: map[types.SettingName]string{
+			types.SettingNameDefaultInstanceManagerImage:       TestInstanceManagerImage,
+			types.SettingNameStorageOverProvisioningPercentage: "100",
+			types.SettingNameStorageMinimalAvailablePercentage: "0",
+			types.SettingNameReplicaSoftAntiAffinity:           "false",
+			types.SettingNameReplicaZoneSoftAntiAffinity:       "true",
+			types.SettingNameReplicaDiskSoftAntiAffinity:       "true",
+		},
+	}
+	for name, value := range settings {
+		env.settings[name] = value
+	}
+	env.addNodeOptimisticLockReactor()
+
+	ei := newEngineImage(TestEngineImage, longhorn.EngineImageStateDeployed)
+	for _, node := range nodes {
+		ei.Status.NodeDeploymentMap[node.Name] = true
+		n, err := env.lhClient.LonghornV1beta2().Nodes(TestNamespace).Create(context.TODO(), node, metav1.CreateOptions{})
+		c.Assert(err, IsNil)
+		im, err := env.lhClient.LonghornV1beta2().InstanceManagers(TestNamespace).Create(context.TODO(), newInstanceManager(node.Name), metav1.CreateOptions{})
+		c.Assert(err, IsNil)
+		env.objects = append(env.objects, n, im)
+	}
+	ei, err := env.lhClient.LonghornV1beta2().EngineImages(TestNamespace).Create(context.TODO(), ei, metav1.CreateOptions{})
+	c.Assert(err, IsNil)
+	env.objects = append(env.objects, ei)
+	for name, value := range env.settings {
+		setting, err := env.lhClient.LonghornV1beta2().Settings(TestNamespace).Create(context.TODO(), initSettings(string(name), value), metav1.CreateOptions{})
+		c.Assert(err, IsNil)
+		env.objects = append(env.objects, setting)
+	}
+	return env
+}
+
+func (env *reservationTestEnv) newScheduler(c *C) *ReplicaScheduler {
+	informerFactories := util.NewInformerFactories(TestNamespace, env.kubeClient, env.lhClient, controller.NoResyncPeriodFunc())
+	lhInformers := informerFactories.LhInformerFactory.Longhorn().V1beta2()
+	nodeIndexer := lhInformers.Nodes().Informer().GetIndexer()
+	for _, obj := range env.objects {
+		var indexer cache.Indexer
+		switch o := obj.(type) {
+		case *longhorn.Node:
+			indexer = nodeIndexer
+			// Start from the current Node in the API.
+			current, err := env.lhClient.LonghornV1beta2().Nodes(TestNamespace).Get(context.TODO(), o.Name, metav1.GetOptions{})
+			c.Assert(err, IsNil)
+			obj = current
+		case *longhorn.InstanceManager:
+			indexer = lhInformers.InstanceManagers().Informer().GetIndexer()
+		case *longhorn.EngineImage:
+			indexer = lhInformers.EngineImages().Informer().GetIndexer()
+		case *longhorn.Setting:
+			indexer = lhInformers.Settings().Informer().GetIndexer()
+		case *longhorn.Replica:
+			indexer = lhInformers.Replicas().Informer().GetIndexer()
+		}
+		c.Assert(indexer.Add(obj), IsNil)
+	}
+	env.nodeIndexersLock.Lock()
+	env.nodeIndexers = append(env.nodeIndexers, nodeIndexer)
+	env.nodeIndexersLock.Unlock()
+	return newReplicaScheduler(env.lhClient, env.kubeClient, apiextensionsfake.NewSimpleClientset(), informerFactories) // nolint: staticcheck
+}
+
+func (env *reservationTestEnv) getDiskStatus(c *C, nodeName, diskID string) *longhorn.DiskStatus {
+	node, err := env.lhClient.LonghornV1beta2().Nodes(TestNamespace).Get(context.TODO(), nodeName, metav1.GetOptions{})
+	c.Assert(err, IsNil)
+	return node.Status.DiskStatus[diskID]
+}
+
+// updateNode changes the Node in the fake API and in the scheduler caches.
+func (env *reservationTestEnv) updateNode(c *C, nodeName string, mutate func(node *longhorn.Node)) {
+	node, err := env.lhClient.LonghornV1beta2().Nodes(TestNamespace).Get(context.TODO(), nodeName, metav1.GetOptions{})
+	c.Assert(err, IsNil)
+	mutate(node)
+	_, err = env.lhClient.LonghornV1beta2().Nodes(TestNamespace).Update(context.TODO(), node, metav1.UpdateOptions{})
+	c.Assert(err, IsNil)
+}
+
+// injectConcurrentNodeUpdate lets another writer update the Node right before
+// the next reservation write on it, so that write hits a conflict.
+func (env *reservationTestEnv) injectConcurrentNodeUpdate(c *C, nodeName string, mutate func(node *longhorn.Node)) {
+	injected := false
+	env.lhClient.PrependReactor("update", "nodes", func(action clienttesting.Action) (bool, runtime.Object, error) {
+		if injected || action.(clienttesting.UpdateAction).GetObject().(*longhorn.Node).Name != nodeName {
+			return false, nil, nil
+		}
+		injected = true
+		gvr := longhorn.SchemeGroupVersion.WithResource("nodes")
+		obj, err := env.lhClient.Tracker().Get(gvr, TestNamespace, nodeName)
+		c.Assert(err, IsNil)
+		node := obj.(*longhorn.Node).DeepCopy()
+		mutate(node)
+		rv, _ := strconv.ParseInt(node.ResourceVersion, 10, 64)
+		node.ResourceVersion = strconv.FormatInt(rv+1, 10)
+		c.Assert(env.lhClient.Tracker().Update(gvr, node, TestNamespace), IsNil)
+		env.syncNodeCaches(node)
+		return true, nil, apierrors.NewConflict(gvr.GroupResource(), nodeName, fmt.Errorf("injected concurrent update"))
+	})
+}
+
+// alwaysConflictOn makes every write to the Node lose to another writer, which
+// advances the Node. It returns the number of writes seen.
+func (env *reservationTestEnv) alwaysConflictOn(c *C, nodeName string) *int {
+	gvr := longhorn.SchemeGroupVersion.WithResource("nodes")
+	writes := 0
+	env.lhClient.PrependReactor("update", "nodes", func(action clienttesting.Action) (bool, runtime.Object, error) {
+		if action.(clienttesting.UpdateAction).GetObject().(*longhorn.Node).Name != nodeName {
+			return false, nil, nil
+		}
+		writes++
+		obj, err := env.lhClient.Tracker().Get(gvr, TestNamespace, nodeName)
+		c.Assert(err, IsNil)
+		node := obj.(*longhorn.Node).DeepCopy()
+		rv, _ := strconv.ParseInt(node.ResourceVersion, 10, 64)
+		node.ResourceVersion = strconv.FormatInt(rv+1, 10)
+		c.Assert(env.lhClient.Tracker().Update(gvr, node, TestNamespace), IsNil)
+		env.syncNodeCaches(node)
+		return true, nil, apierrors.NewConflict(gvr.GroupResource(), nodeName, fmt.Errorf("always conflict"))
+	})
+	return &writes
+}
+
+func newReservationTestVolume(name string, replicaCount int) (*longhorn.Volume, map[string]*longhorn.Replica) {
+	volume := newVolume(name, replicaCount)
+	volume.Spec.Size = reservationTestRepSize
+	replicas := map[string]*longhorn.Replica{}
+	for range replicaCount {
+		r := newReplicaForVolume(volume)
+		replicas[r.Name] = r
+	}
+	return volume, replicas
+}
+
+func fillDisk(diskID string) func(node *longhorn.Node) {
+	return func(node *longhorn.Node) {
+		node.Status.DiskStatus[diskID].StorageScheduled = reservationTestDiskSize
+	}
+}
+
+func (s *TestSuite) TestScheduleReplicaReservationConcurrentVolumes(c *C) {
+	diskID := getDiskID(TestNode1, "1")
+	for range 20 {
+		env := newReservationTestEnv(c, []*longhorn.Node{newReservationTestNode(TestNode1, TestZone1, 1)}, nil)
+		schedulers := []*ReplicaScheduler{env.newScheduler(c), env.newScheduler(c)}
+
+		type result struct {
+			replica *longhorn.Replica
+			errs    multierr.MultiError
+			err     error
+		}
+		results := make([]result, len(schedulers))
+		var wg sync.WaitGroup
+		for i, rcs := range schedulers {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				volume, replicas := newReservationTestVolume(fmt.Sprintf("volume-%d", i), 1)
+				for _, r := range replicas {
+					sr, errs, err := rcs.ScheduleReplica(r, replicas, volume)
+					results[i] = result{sr, errs, err}
+				}
+			}()
+		}
+		wg.Wait()
+
+		placed := 0
+		for _, res := range results {
+			c.Assert(res.err, IsNil)
+			if res.replica != nil {
+				placed++
+				c.Assert(res.replica.Spec.DiskID, Equals, diskID)
+				continue
+			}
+			// Only the real reason is reported, as for sequential scheduling.
+			c.Assert(res.errs, HasLen, 1)
+			c.Assert(res.errs[longhorn.ErrorReplicaScheduleInsufficientStorage], NotNil)
+		}
+		c.Assert(placed, Equals, 1)
+		diskStatus := env.getDiskStatus(c, TestNode1, diskID)
+		c.Assert(diskStatus.StorageScheduled, Equals, reservationTestRepSize)
+		c.Assert(diskStatus.ReservedStorage, HasLen, 1)
+	}
+}
+
+func (s *TestSuite) TestScheduleReplicaReservationConcurrentMultiReplicaVolumes(c *C) {
+	nodes := []*longhorn.Node{
+		newReservationTestNode(TestNode1, TestZone1, 1),
+		newReservationTestNode(TestNode2, TestZone1, 1),
+		newReservationTestNode(TestNode3, TestZone1, 1),
+	}
+	env := newReservationTestEnv(c, nodes, nil)
+
+	var wg sync.WaitGroup
+	placed := make([]int, 2)
+	for i := range placed {
+		rcs := env.newScheduler(c)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			volume, replicas := newReservationTestVolume(fmt.Sprintf("volume-%d", i), 3)
+			for _, r := range replicas {
+				sr, _, err := rcs.ScheduleReplica(r, replicas, volume)
+				c.Check(err, IsNil)
+				if sr != nil {
+					placed[i]++
+				}
+			}
+		}()
+	}
+	wg.Wait()
+
+	c.Assert(placed[0]+placed[1], Equals, 3)
+	for _, node := range nodes {
+		diskStatus := env.getDiskStatus(c, node.Name, getDiskID(node.Name, "1"))
+		c.Assert(diskStatus.StorageScheduled, Equals, reservationTestRepSize)
+		c.Assert(diskStatus.ReservedStorage, HasLen, 1)
+	}
+}
+
+// The cache shows the reservations of the replicas placed earlier in the
+// sync, so they must not be counted again as in-flight replicas.
+func (s *TestSuite) TestScheduleReplicaReservationSameVolumeOnOneDisk(c *C) {
+	diskID := getDiskID(TestNode1, "1")
+	node := newReservationTestNode(TestNode1, TestZone1, 1)
+	node.Status.DiskStatus[diskID].StorageMaximum = 100 * reservationTestGi
+	node.Status.DiskStatus[diskID].StorageAvailable = 100 * reservationTestGi
+	env := newReservationTestEnv(c, []*longhorn.Node{node}, map[types.SettingName]string{
+		types.SettingNameReplicaSoftAntiAffinity: "true",
+	})
+	rcs := env.newScheduler(c)
+
+	volume, replicas := newReservationTestVolume(TestVolumeName, 3)
+	for _, r := range replicas {
+		sr, errs, err := rcs.ScheduleReplica(r, replicas, volume)
+		c.Assert(err, IsNil)
+		c.Assert(errs, HasLen, 0)
+		c.Assert(sr, NotNil)
+		c.Assert(sr.Spec.DiskID, Equals, diskID)
+	}
+
+	diskStatus := env.getDiskStatus(c, TestNode1, diskID)
+	c.Assert(diskStatus.StorageScheduled, Equals, 3*reservationTestRepSize)
+	c.Assert(diskStatus.ReservedStorage, HasLen, 3)
+
+	extra := newReplicaForVolume(volume)
+	replicas[extra.Name] = extra
+	sr, errs, err := rcs.ScheduleReplica(extra, replicas, volume)
+	c.Assert(err, IsNil)
+	c.Assert(sr, IsNil)
+	c.Assert(errs, Not(HasLen), 0)
+}
+
+func (s *TestSuite) TestScheduleReplicaReservationRetryAfterFailedSave(c *C) {
+	diskID := getDiskID(TestNode1, "1")
+	env := newReservationTestEnv(c, []*longhorn.Node{newReservationTestNode(TestNode1, TestZone1, 1)}, nil)
+	rcs := env.newScheduler(c)
+
+	volume, replicas := newReservationTestVolume(TestVolumeName, 1)
+	var replica *longhorn.Replica
+	for _, r := range replicas {
+		replica = r
+	}
+
+	sr, _, err := rcs.ScheduleReplica(replica.DeepCopy(), replicas, volume)
+	c.Assert(err, IsNil)
+	c.Assert(sr, NotNil)
+	c.Assert(sr.Spec.DiskID, Equals, diskID)
+
+	// The replica save failed, so the replica is retried unassigned. The cache
+	// now shows its reservation, which must not be counted against it again.
+	sr, errs, err := rcs.ScheduleReplica(replica.DeepCopy(), replicas, volume)
+	c.Assert(err, IsNil)
+	c.Assert(errs, HasLen, 0)
+	c.Assert(sr, NotNil)
+	c.Assert(sr.Spec.DiskID, Equals, diskID)
+
+	diskStatus := env.getDiskStatus(c, TestNode1, diskID)
+	c.Assert(diskStatus.StorageScheduled, Equals, reservationTestRepSize)
+	c.Assert(diskStatus.ReservedStorage, DeepEquals, map[string]int64{
+		types.GetReplicaReservedStorageKey(replica.Name): reservationTestRepSize,
+	})
+}
+
+func (s *TestSuite) TestScheduleReplicaReservationConfirmedReplica(c *C) {
+	diskID := getDiskID(TestNode1, "1")
+	env := newReservationTestEnv(c, []*longhorn.Node{newReservationTestNode(TestNode1, TestZone1, 1)}, nil)
+	rcs := env.newScheduler(c)
+
+	volume, replicas := newReservationTestVolume(TestVolumeName, 1)
+	var replica *longhorn.Replica
+	for _, r := range replicas {
+		replica = r
+	}
+	// The replica is already confirmed on the disk, but this owner still sees
+	// it unassigned.
+	env.updateNode(c, TestNode1, func(node *longhorn.Node) {
+		node.Status.DiskStatus[diskID].StorageScheduled = reservationTestRepSize
+		node.Status.DiskStatus[diskID].ScheduledReplica = map[string]int64{replica.Name: reservationTestRepSize}
+	})
+
+	sr, _, err := rcs.ScheduleReplica(replica, replicas, volume)
+	c.Assert(err, IsNil)
+	c.Assert(sr, NotNil)
+	c.Assert(sr.Spec.DiskID, Equals, diskID)
+
+	diskStatus := env.getDiskStatus(c, TestNode1, diskID)
+	c.Assert(diskStatus.StorageScheduled, Equals, reservationTestRepSize)
+	c.Assert(diskStatus.ReservedStorage, HasLen, 0)
+}
+
+// A concurrent writer changes the Node between the candidate selection and
+// the reservation write: the write conflicts, the scheduler waits for the
+// cache to catch up, checks again and rejects the disk.
+func (s *TestSuite) TestScheduleReplicaReservationRejectedAfterConflict(c *C) {
+	diskID := getDiskID(TestNode1, "1")
+	testCases := map[string]func(node *longhorn.Node){
+		"disk does not allow scheduling": func(node *longhorn.Node) {
+			disk := node.Spec.Disks[diskID]
+			disk.AllowScheduling = false
+			node.Spec.Disks[diskID] = disk
+		},
+		"disk eviction requested": func(node *longhorn.Node) {
+			disk := node.Spec.Disks[diskID]
+			disk.EvictionRequested = true
+			node.Spec.Disks[diskID] = disk
+		},
+		"disk not schedulable": func(node *longhorn.Node) {
+			node.Status.DiskStatus[diskID].Conditions = []longhorn.Condition{
+				newCondition(longhorn.DiskConditionTypeSchedulable, longhorn.ConditionStatusFalse),
+			}
+		},
+		"node does not allow scheduling": func(node *longhorn.Node) {
+			node.Spec.AllowScheduling = false
+		},
+		"node tags do not match": func(node *longhorn.Node) {
+			node.Spec.Tags = []string{"other"}
+		},
+		"disk full": fillDisk(diskID),
+		"node left the required zone": func(node *longhorn.Node) {
+			node.Status.Zone = TestZone2
+		},
+	}
+	for name, mutate := range testCases {
+		fmt.Printf("testing %v\n", name)
+		env := newReservationTestEnv(c, []*longhorn.Node{newReservationTestNode(TestNode1, TestZone1, 1)}, nil)
+		rcs := env.newScheduler(c)
+		volume, replicas := newReservationTestVolume(TestVolumeName, 1)
+		if name == "node tags do not match" {
+			env.updateNode(c, TestNode1, func(node *longhorn.Node) { node.Spec.Tags = []string{"race"} })
+			volume.Spec.NodeSelector = []string{"race"}
+		}
+		if name == "node left the required zone" {
+			volume.Spec.TopologyRequirement = []longhorn.VolumeTopologyTerm{{Zone: TestZone1}}
+		}
+		env.injectConcurrentNodeUpdate(c, TestNode1, mutate)
+
+		for _, r := range replicas {
+			sr, errs, err := rcs.ScheduleReplica(r, replicas, volume)
+			c.Assert(err, IsNil)
+			c.Assert(sr, IsNil)
+			c.Assert(errs, Not(HasLen), 0)
+			c.Assert(r.Spec.NodeID, Equals, "")
+		}
+		node, err := env.lhClient.LonghornV1beta2().Nodes(TestNamespace).Get(context.TODO(), TestNode1, metav1.GetOptions{})
+		c.Assert(err, IsNil)
+		for _, diskStatus := range node.Status.DiskStatus {
+			c.Assert(diskStatus.ReservedStorage, HasLen, 0)
+		}
+	}
+}
+
+// After a conflict that does not affect the disk, the reservation succeeds.
+func (s *TestSuite) TestScheduleReplicaReservationSucceedsAfterConflict(c *C) {
+	diskID := getDiskID(TestNode1, "1")
+	env := newReservationTestEnv(c, []*longhorn.Node{newReservationTestNode(TestNode1, TestZone1, 1)}, nil)
+	rcs := env.newScheduler(c)
+	env.injectConcurrentNodeUpdate(c, TestNode1, func(node *longhorn.Node) {
+		node.Status.DiskStatus[diskID].StorageScheduled = 10 * reservationTestGi
+	})
+
+	volume, replicas := newReservationTestVolume(TestVolumeName, 1)
+	for _, r := range replicas {
+		sr, _, err := rcs.ScheduleReplica(r, replicas, volume)
+		c.Assert(err, IsNil)
+		c.Assert(sr, NotNil)
+	}
+	diskStatus := env.getDiskStatus(c, TestNode1, diskID)
+	c.Assert(diskStatus.StorageScheduled, Equals, 10*reservationTestGi+reservationTestRepSize)
+	c.Assert(diskStatus.ReservedStorage, HasLen, 1)
+}
+
+// The reservation on a disk whose UUID changed is rejected, and the replica is
+// placed on the disk under its new UUID instead.
+func (s *TestSuite) TestScheduleReplicaReservationDiskUUIDChanged(c *C) {
+	diskID := getDiskID(TestNode1, "1")
+	env := newReservationTestEnv(c, []*longhorn.Node{newReservationTestNode(TestNode1, TestZone1, 1)}, nil)
+	rcs := env.newScheduler(c)
+	env.injectConcurrentNodeUpdate(c, TestNode1, func(node *longhorn.Node) {
+		node.Status.DiskStatus[diskID].DiskUUID = "new-disk-uuid"
+	})
+
+	volume, replicas := newReservationTestVolume(TestVolumeName, 1)
+	for _, r := range replicas {
+		sr, _, err := rcs.ScheduleReplica(r, replicas, volume)
+		c.Assert(err, IsNil)
+		c.Assert(sr, NotNil)
+		c.Assert(sr.Spec.DiskID, Equals, "new-disk-uuid")
+	}
+	c.Assert(env.getDiskStatus(c, TestNode1, diskID).ReservedStorage, HasLen, 1)
+}
+
+func (s *TestSuite) TestScheduleReplicaReservationBestEffortLocalityFallback(c *C) {
+	env := newReservationTestEnv(c, []*longhorn.Node{
+		newReservationTestNode(TestNode1, TestZone1, 1),
+		newReservationTestNode(TestNode2, TestZone1, 1),
+	}, nil)
+	rcs := env.newScheduler(c)
+	env.injectConcurrentNodeUpdate(c, TestNode1, fillDisk(getDiskID(TestNode1, "1")))
+
+	volume, replicas := newReservationTestVolume(TestVolumeName, 1)
+	volume.Spec.DataLocality = longhorn.DataLocalityBestEffort
+	volume.Spec.NodeID = TestNode1
+	for _, r := range replicas {
+		sr, _, err := rcs.ScheduleReplica(r, replicas, volume)
+		c.Assert(err, IsNil)
+		c.Assert(sr, NotNil)
+		c.Assert(sr.Spec.NodeID, Equals, TestNode2)
+	}
+	c.Assert(env.getDiskStatus(c, TestNode1, getDiskID(TestNode1, "1")).ReservedStorage, HasLen, 0)
+	c.Assert(env.getDiskStatus(c, TestNode2, getDiskID(TestNode2, "1")).StorageScheduled, Equals, reservationTestRepSize)
+}
+
+// When the disk in the preferred soft anti-affinity tier is rejected, the
+// replica falls back to a lower tier in the same call.
+func (s *TestSuite) TestScheduleReplicaReservationSoftAntiAffinityFallback(c *C) {
+	env := newReservationTestEnv(c, []*longhorn.Node{
+		newReservationTestNode(TestNode1, TestZone1, 1),
+		newReservationTestNode(TestNode2, TestZone1, 1),
+		newReservationTestNode(TestNode3, TestZone2, 1),
+	}, nil)
+	rcs := env.newScheduler(c)
+	// The disk in the unused zone gets filled by another writer.
+	env.injectConcurrentNodeUpdate(c, TestNode3, fillDisk(getDiskID(TestNode3, "1")))
+
+	volume, replicas := newReservationTestVolume(TestVolumeName, 2)
+	var pending *longhorn.Replica
+	for _, r := range replicas {
+		if pending == nil {
+			pending = r
+			continue
+		}
+		r.Spec.NodeID = TestNode1
+		r.Spec.DiskID = getDiskID(TestNode1, "1")
+	}
+
+	sr, _, err := rcs.ScheduleReplica(pending, replicas, volume)
+	c.Assert(err, IsNil)
+	c.Assert(sr, NotNil)
+	c.Assert(sr.Spec.NodeID, Equals, TestNode2)
+}
+
+func (s *TestSuite) TestScheduleReplicaReservationConflictsExhausted(c *C) {
+	env := newReservationTestEnv(c, []*longhorn.Node{newReservationTestNode(TestNode1, TestZone1, 1)}, nil)
+	rcs := env.newScheduler(c)
+	writes := env.alwaysConflictOn(c, TestNode1)
+
+	volume, replicas := newReservationTestVolume(TestVolumeName, 1)
+	for _, r := range replicas {
+		sr, errs, err := rcs.ScheduleReplica(r, replicas, volume)
+		c.Assert(err, NotNil)
+		c.Assert(errors.Is(err, errReservationContention), Equals, true)
+		c.Assert(apierrors.IsConflict(errors.Cause(err)), Equals, false)
+		c.Assert(errs, IsNil)
+		c.Assert(sr, IsNil)
+		c.Assert(r.Spec.NodeID, Equals, "")
+	}
+	c.Assert(*writes, Equals, maxReservationConflicts)
+}
+
+// A disk under contention is skipped for another disk in the same tier.
+func (s *TestSuite) TestScheduleReplicaReservationContendedDiskSkipped(c *C) {
+	node2 := newReservationTestNode(TestNode2, TestZone1, 1)
+	// The balance score prefers node 1.
+	node2.Status.DiskStatus[getDiskID(TestNode2, "1")].StorageScheduled = 10 * reservationTestGi
+	env := newReservationTestEnv(c, []*longhorn.Node{newReservationTestNode(TestNode1, TestZone1, 1), node2}, nil)
+	rcs := env.newScheduler(c)
+	writes := env.alwaysConflictOn(c, TestNode1)
+
+	volume, replicas := newReservationTestVolume(TestVolumeName, 1)
+	for _, r := range replicas {
+		sr, _, err := rcs.ScheduleReplica(r, replicas, volume)
+		c.Assert(err, IsNil)
+		c.Assert(sr, NotNil)
+		c.Assert(sr.Spec.NodeID, Equals, TestNode2)
+	}
+	c.Assert(*writes, Equals, maxReservationConflicts)
+}
+
+// All disks of a node under contention are skipped, since they share the Node.
+func (s *TestSuite) TestScheduleReplicaReservationContendedNodeSkipped(c *C) {
+	node2 := newReservationTestNode(TestNode2, TestZone1, 1)
+	node2.Status.DiskStatus[getDiskID(TestNode2, "1")].StorageScheduled = 10 * reservationTestGi
+	env := newReservationTestEnv(c, []*longhorn.Node{newReservationTestNode(TestNode1, TestZone1, 2), node2}, map[types.SettingName]string{
+		types.SettingNameReplicaSoftAntiAffinity: "true",
+	})
+	rcs := env.newScheduler(c)
+	writes := env.alwaysConflictOn(c, TestNode1)
+
+	volume, replicas := newReservationTestVolume(TestVolumeName, 1)
+	for _, r := range replicas {
+		sr, _, err := rcs.ScheduleReplica(r, replicas, volume)
+		c.Assert(err, IsNil)
+		c.Assert(sr, NotNil)
+		c.Assert(sr.Spec.NodeID, Equals, TestNode2)
+	}
+	c.Assert(*writes, Equals, maxReservationConflicts)
+}
+
+// A disk that already holds the replica's reservation is not skipped with its
+// contended node, since reusing it needs no write.
+func (s *TestSuite) TestScheduleReplicaReservationContendedNodeKeepsReservedDisk(c *C) {
+	disk1, disk2 := getDiskID(TestNode1, "1"), getDiskID(TestNode1, "2")
+	node := newReservationTestNode(TestNode1, TestZone1, 2)
+	for _, diskID := range []string{disk1, disk2} {
+		node.Status.DiskStatus[diskID].StorageMaximum = 100 * reservationTestGi
+		node.Status.DiskStatus[diskID].StorageAvailable = 100 * reservationTestGi
+	}
+	env := newReservationTestEnv(c, []*longhorn.Node{node}, nil)
+	volume, replicas := newReservationTestVolume(TestVolumeName, 1)
+	var replica *longhorn.Replica
+	for _, r := range replicas {
+		replica = r
+	}
+	// The replica's save failed after reserving disk 2, which also holds 40Gi of
+	// other replicas, so the balance score prefers the empty disk 1.
+	env.updateNode(c, TestNode1, func(node *longhorn.Node) {
+		node.Status.DiskStatus[disk2].StorageScheduled = 40*reservationTestGi + reservationTestRepSize
+		node.Status.DiskStatus[disk2].ReservedStorage = map[string]int64{
+			types.GetReplicaReservedStorageKey(replica.Name): reservationTestRepSize,
+		}
+	})
+	rcs := env.newScheduler(c)
+	writes := env.alwaysConflictOn(c, TestNode1)
+
+	sr, _, err := rcs.ScheduleReplica(replica, replicas, volume)
+	c.Assert(err, IsNil)
+	c.Assert(sr, NotNil)
+	c.Assert(sr.Spec.DiskID, Equals, disk2)
+	c.Assert(*writes, Equals, maxReservationConflicts)
+}
+
+// Contention on the preferred soft anti-affinity tier does not make the
+// replica fall back to a lower tier; it is retried later instead.
+func (s *TestSuite) TestScheduleReplicaReservationContentionNoTierFallback(c *C) {
+	env := newReservationTestEnv(c, []*longhorn.Node{
+		newReservationTestNode(TestNode1, TestZone1, 1),
+		newReservationTestNode(TestNode2, TestZone1, 1),
+		newReservationTestNode(TestNode3, TestZone2, 1),
+	}, nil)
+	rcs := env.newScheduler(c)
+	env.alwaysConflictOn(c, TestNode3)
+
+	volume, replicas := newReservationTestVolume(TestVolumeName, 2)
+	var pending *longhorn.Replica
+	for _, r := range replicas {
+		if pending == nil {
+			pending = r
+			continue
+		}
+		r.Spec.NodeID = TestNode1
+		r.Spec.DiskID = getDiskID(TestNode1, "1")
+	}
+
+	sr, _, err := rcs.ScheduleReplica(pending, replicas, volume)
+	c.Assert(errors.Is(err, errReservationContention), Equals, true)
+	c.Assert(sr, IsNil)
+	c.Assert(env.getDiskStatus(c, TestNode2, getDiskID(TestNode2, "1")).ReservedStorage, HasLen, 0)
+}
+
+// When the cache does not catch up after a conflict, the scheduler gives up
+// instead of retrying on the same version.
+func (s *TestSuite) TestScheduleReplicaReservationCacheDoesNotCatchUp(c *C) {
+	env := newReservationTestEnv(c, []*longhorn.Node{newReservationTestNode(TestNode1, TestZone1, 1)}, nil)
+	rcs := env.newScheduler(c)
+	writes := 0
+	env.lhClient.PrependReactor("update", "nodes", func(action clienttesting.Action) (bool, runtime.Object, error) {
+		writes++
+		return true, nil, apierrors.NewConflict(longhorn.Resource("nodes"), TestNode1, fmt.Errorf("always conflict"))
+	})
+
+	volume, replicas := newReservationTestVolume(TestVolumeName, 1)
+	for _, r := range replicas {
+		sr, _, err := rcs.ScheduleReplica(r, replicas, volume)
+		c.Assert(err, NotNil)
+		c.Assert(sr, IsNil)
+	}
+	c.Assert(writes, Equals, 1)
+}
+
+func (s *TestSuite) TestScheduleReplicaReservationNodeDeleted(c *C) {
+	env := newReservationTestEnv(c, []*longhorn.Node{newReservationTestNode(TestNode1, TestZone1, 1)}, nil)
+	rcs := env.newScheduler(c)
+	env.lhClient.PrependReactor("update", "nodes", func(action clienttesting.Action) (bool, runtime.Object, error) {
+		return true, nil, apierrors.NewNotFound(longhorn.Resource("nodes"), TestNode1)
+	})
+
+	volume, replicas := newReservationTestVolume(TestVolumeName, 1)
+	for _, r := range replicas {
+		sr, errs, err := rcs.ScheduleReplica(r, replicas, volume)
+		c.Assert(err, IsNil)
+		c.Assert(sr, IsNil)
+		c.Assert(errs[longhorn.ErrorReplicaScheduleNodeUnavailable], NotNil)
+	}
+}
+
+// The replica takes the disk path seen by the successful reservation.
+func (s *TestSuite) TestScheduleReplicaReservationDiskPathChanged(c *C) {
+	diskID := getDiskID(TestNode1, "1")
+	env := newReservationTestEnv(c, []*longhorn.Node{newReservationTestNode(TestNode1, TestZone1, 1)}, nil)
+	rcs := env.newScheduler(c)
+	env.injectConcurrentNodeUpdate(c, TestNode1, func(node *longhorn.Node) {
+		disk := node.Spec.Disks[diskID]
+		disk.Path = "/new/path"
+		node.Spec.Disks[diskID] = disk
+	})
+
+	volume, replicas := newReservationTestVolume(TestVolumeName, 1)
+	for _, r := range replicas {
+		sr, _, err := rcs.ScheduleReplica(r, replicas, volume)
+		c.Assert(err, IsNil)
+		c.Assert(sr, NotNil)
+		c.Assert(sr.Spec.DiskPath, Equals, "/new/path")
+	}
+}
+
+// Choosing a node to attach a strict-local volume checks in the name of its
+// pending replica, so the replica's own reservation does not make the only
+// disk look full.
+func (s *TestSuite) TestGetReadyNodeForVolumeAttachCreditsPendingReplica(c *C) {
+	diskID := getDiskID(TestNode1, "1")
+	env := newReservationTestEnv(c, []*longhorn.Node{newReservationTestNode(TestNode1, TestZone1, 1)}, nil)
+	volume, replicas := newReservationTestVolume(TestVolumeName, 1)
+	volume.Spec.DataLocality = longhorn.DataLocalityStrictLocal
+	for _, r := range replicas {
+		r.Namespace = TestNamespace
+		created, err := env.lhClient.LonghornV1beta2().Replicas(TestNamespace).Create(context.TODO(), r, metav1.CreateOptions{})
+		c.Assert(err, IsNil)
+		env.objects = append(env.objects, created)
+		env.updateNode(c, TestNode1, func(node *longhorn.Node) {
+			node.Status.DiskStatus[diskID].StorageScheduled = reservationTestDiskSize
+			node.Status.DiskStatus[diskID].ReservedStorage = map[string]int64{
+				types.GetReplicaReservedStorageKey(r.Name): reservationTestDiskSize - 10*reservationTestGi,
+			}
+		})
+	}
+	// The pending replica needs 30Gi and holds 40Gi of the 50Gi disk.
+	rcs := env.newScheduler(c)
+
+	nodeID, err := rcs.GetReadyNodeForVolumeAttach(volume, "")
+	c.Assert(err, IsNil)
+	c.Assert(nodeID, Equals, TestNode1)
+}
+
+// A retried replica that holds a smaller reservation is only charged the
+// difference.
+func (s *TestSuite) TestScheduleReplicaReservationPartialPrevious(c *C) {
+	diskID := getDiskID(TestNode1, "1")
+	env := newReservationTestEnv(c, []*longhorn.Node{newReservationTestNode(TestNode1, TestZone1, 1)}, nil)
+	volume, replicas := newReservationTestVolume(TestVolumeName, 1)
+	var replica *longhorn.Replica
+	for _, r := range replicas {
+		replica = r
+	}
+	// 20Gi is used by others and 10Gi is already reserved for this replica.
+	env.updateNode(c, TestNode1, func(node *longhorn.Node) {
+		node.Status.DiskStatus[diskID].StorageScheduled = 30 * reservationTestGi
+		node.Status.DiskStatus[diskID].ReservedStorage = map[string]int64{
+			types.GetReplicaReservedStorageKey(replica.Name): 10 * reservationTestGi,
+		}
+	})
+	rcs := env.newScheduler(c)
+
+	sr, _, err := rcs.ScheduleReplica(replica, replicas, volume)
+	c.Assert(err, IsNil)
+	c.Assert(sr, NotNil)
+	diskStatus := env.getDiskStatus(c, TestNode1, diskID)
+	c.Assert(diskStatus.StorageScheduled, Equals, 50*reservationTestGi)
+	c.Assert(diskStatus.ReservedStorage, DeepEquals, map[string]int64{
+		types.GetReplicaReservedStorageKey(replica.Name): reservationTestRepSize,
+	})
+}
+
+// Workers of one manager share one scheduler and one cache. Five workers
+// placing a 30Gi replica each on a 100Gi disk at once fill it to exactly 90Gi.
+func (s *TestSuite) TestScheduleReplicaReservationConcurrentWorkersSameManager(c *C) {
+	diskID := getDiskID(TestNode1, "1")
+	node := newReservationTestNode(TestNode1, TestZone1, 1)
+	node.Status.DiskStatus[diskID].StorageMaximum = 100 * reservationTestGi
+	node.Status.DiskStatus[diskID].StorageAvailable = 100 * reservationTestGi
+	env := newReservationTestEnv(c, []*longhorn.Node{node}, nil)
+	rcs := env.newScheduler(c)
+
+	const workers = 5
+	placed := make([]bool, workers)
+	var wg sync.WaitGroup
+	for i := range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			volume, replicas := newReservationTestVolume(fmt.Sprintf("volume-%d", i), 1)
+			for _, r := range replicas {
+				sr, errs, err := rcs.ScheduleReplica(r, replicas, volume)
+				c.Check(err, IsNil)
+				if sr != nil {
+					placed[i] = true
+				} else {
+					c.Check(errs[longhorn.ErrorReplicaScheduleInsufficientStorage], NotNil)
+				}
+			}
+		}()
+	}
+	wg.Wait()
+
+	count := 0
+	for _, p := range placed {
+		if p {
+			count++
+		}
+	}
+	c.Assert(count, Equals, 3)
+	diskStatus := env.getDiskStatus(c, TestNode1, diskID)
+	c.Assert(diskStatus.StorageScheduled, Equals, 3*reservationTestRepSize)
+	c.Assert(diskStatus.ReservedStorage, HasLen, 3)
+}
+
+// Workers of one manager place the replicas of several 3-replica volumes at
+// once, while the cluster only has room for one full set: no disk goes over its
+// limit, and replicas of the same volume never share a node.
+func (s *TestSuite) TestScheduleReplicaReservationConcurrentWorkersMultiReplicaVolumes(c *C) {
+	nodes := []*longhorn.Node{
+		newReservationTestNode(TestNode1, TestZone1, 1),
+		newReservationTestNode(TestNode2, TestZone1, 1),
+		newReservationTestNode(TestNode3, TestZone1, 1),
+	}
+	env := newReservationTestEnv(c, nodes, nil)
+	rcs := env.newScheduler(c)
+
+	const workers = 4
+	placedNodes := make([]map[string]int, workers)
+	var wg sync.WaitGroup
+	for i := range workers {
+		placedNodes[i] = map[string]int{}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			volume, replicas := newReservationTestVolume(fmt.Sprintf("volume-%d", i), 3)
+			for _, r := range replicas {
+				sr, _, err := rcs.ScheduleReplica(r, replicas, volume)
+				c.Check(err, IsNil)
+				if sr != nil {
+					placedNodes[i][sr.Spec.NodeID]++
+				}
+			}
+		}()
+	}
+	wg.Wait()
+
+	total := 0
+	for _, perNode := range placedNodes {
+		for _, n := range perNode {
+			c.Assert(n, Equals, 1)
+			total += n
+		}
+	}
+	c.Assert(total, Equals, 3)
+	for _, node := range nodes {
+		diskStatus := env.getDiskStatus(c, node.Name, getDiskID(node.Name, "1"))
+		c.Assert(diskStatus.StorageScheduled, Equals, reservationTestRepSize)
+		c.Assert(diskStatus.ReservedStorage, HasLen, 1)
 	}
 }

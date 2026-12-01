@@ -6,6 +6,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/sirupsen/logrus"
 	"github.com/stretchr/testify/require"
@@ -13,6 +14,7 @@ import (
 	. "gopkg.in/check.v1"
 
 	"k8s.io/apimachinery/pkg/api/resource"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/tools/record"
@@ -24,6 +26,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	clientset "k8s.io/client-go/kubernetes"
 	fake "k8s.io/client-go/kubernetes/fake"
+	clienttesting "k8s.io/client-go/testing"
 
 	lhtypes "github.com/longhorn/go-common-libs/types"
 
@@ -3653,4 +3656,158 @@ func TestNodeDiskRecoveryDoesNotUpdateBackingImageManagers(t *testing.T) {
 			require.Empty(t, f.kube.Actions(), "the node controller must not recreate pods")
 		})
 	}
+}
+
+func (s *NodeControllerSuite) TestUpdateDiskStatusReservedStorage(c *C) {
+	vol := newVolume(TestVolumeName, 2)
+	eng := newEngineForVolume(vol)
+	size := vol.Spec.Size
+
+	confirmed := newReplicaForVolume(vol, eng, TestNode1, TestDiskID1)
+	pending := newReplicaForVolume(vol, eng, "", "")
+	onOtherDisk := newReplicaForVolume(vol, eng, TestNode2, TestDiskID2)
+	repairFailed := newReplicaForVolume(vol, eng, TestNode2, TestDiskID1)
+	const (
+		missingReplicaName = "missing-replica"
+		shardKey           = "shard/test-shard"
+	)
+
+	node := newNode(TestNode1, TestNamespace, true, longhorn.ConditionStatusTrue, "")
+	node.Status.DiskStatus[TestDiskID1].ReservedStorage = map[string]int64{
+		types.GetReplicaReservedStorageKey(confirmed.Name):     size,
+		types.GetReplicaReservedStorageKey(pending.Name):       size,
+		types.GetReplicaReservedStorageKey(onOtherDisk.Name):   size,
+		types.GetReplicaReservedStorageKey(missingReplicaName): size,
+		shardKey: 100,
+	}
+
+	s.initTest(c, &NodeControllerFixture{
+		lhNodes:    map[string]*longhorn.Node{TestNode1: node},
+		lhReplicas: []*longhorn.Replica{confirmed, pending, onOtherDisk, repairFailed},
+	})
+	s.lhClient.PrependReactor("update", "replicas", func(action clienttesting.Action) (bool, runtime.Object, error) {
+		return true, nil, apierrors.NewInternalError(fmt.Errorf("injected error"))
+	})
+	now := time.Now()
+	s.controller.nowHandler = func() time.Time { return now }
+
+	sync := func(n *longhorn.Node) *longhorn.DiskStatus {
+		c.Assert(s.controller.updateDiskStatusSchedulableCondition(n), IsNil)
+		return n.Status.DiskStatus[TestDiskID1]
+	}
+
+	diskStatus := sync(node.DeepCopy())
+	// The replica whose NodeID repair fails is still counted.
+	c.Assert(diskStatus.ScheduledReplica, DeepEquals, map[string]int64{
+		confirmed.Name:    size,
+		repairFailed.Name: size,
+	})
+	expectedReserved := map[string]int64{
+		types.GetReplicaReservedStorageKey(pending.Name):       size,
+		types.GetReplicaReservedStorageKey(missingReplicaName): size,
+		shardKey: 100,
+	}
+	c.Assert(diskStatus.ReservedStorage, DeepEquals, expectedReserved)
+	c.Assert(diskStatus.StorageScheduled, Equals, 4*size+100)
+
+	// A replica missing from the cache keeps its reservation during the grace period.
+	now = now.Add(reservationMissingReplicaGracePeriod - time.Second)
+	diskStatus = sync(node.DeepCopy())
+	c.Assert(diskStatus.ReservedStorage, DeepEquals, expectedReserved)
+
+	// A replica that shows up again ends its grace period, and a later miss starts a new one.
+	missing := newReplicaForVolume(vol, eng, "", "")
+	missing.Name = missingReplicaName
+	missing.Namespace = TestNamespace
+	c.Assert(s.lhReplicaIndexer.Add(missing), IsNil)
+	diskStatus = sync(node.DeepCopy())
+	c.Assert(diskStatus.ReservedStorage, DeepEquals, expectedReserved)
+	c.Assert(s.controller.missingReservations, HasLen, 0)
+	c.Assert(s.lhReplicaIndexer.Delete(missing), IsNil)
+	now = now.Add(time.Second)
+	diskStatus = sync(node.DeepCopy())
+	c.Assert(diskStatus.ReservedStorage, DeepEquals, expectedReserved)
+	now = now.Add(reservationMissingReplicaGracePeriod - 2*time.Second)
+	diskStatus = sync(node.DeepCopy())
+	c.Assert(diskStatus.ReservedStorage, DeepEquals, expectedReserved)
+
+	// A NotReady disk resets its usage but keeps the reservations.
+	n := node.DeepCopy()
+	n.Status.DiskStatus[TestDiskID1].Conditions = []longhorn.Condition{
+		newNodeCondition(longhorn.DiskConditionTypeReady, longhorn.ConditionStatusFalse, ""),
+	}
+	diskStatus = sync(n)
+	c.Assert(diskStatus.StorageScheduled, Equals, int64(0))
+	c.Assert(diskStatus.ReservedStorage, DeepEquals, node.Status.DiskStatus[TestDiskID1].ReservedStorage)
+
+	// When the disk is Ready again, the reservations are counted again and the
+	// grace period of the missing replica starts over.
+	n.Status.DiskStatus[TestDiskID1].Conditions = []longhorn.Condition{
+		newNodeCondition(longhorn.DiskConditionTypeReady, longhorn.ConditionStatusTrue, ""),
+	}
+	now = now.Add(time.Minute)
+	diskStatus = sync(n)
+	c.Assert(diskStatus.ReservedStorage, DeepEquals, expectedReserved)
+	c.Assert(diskStatus.StorageScheduled, Equals, 4*size+100)
+
+	// After the grace period the reservation of the missing replica is dropped.
+	now = now.Add(reservationMissingReplicaGracePeriod)
+	beforeExpiry := n.DeepCopy()
+	diskStatus = sync(n)
+	delete(expectedReserved, types.GetReplicaReservedStorageKey(missingReplicaName))
+	c.Assert(diskStatus.ReservedStorage, DeepEquals, expectedReserved)
+	c.Assert(diskStatus.StorageScheduled, Equals, 3*size+100)
+
+	// If that status write failed, the next sync drops it again right away.
+	now = now.Add(time.Second)
+	diskStatus = sync(beforeExpiry)
+	c.Assert(diskStatus.ReservedStorage, DeepEquals, expectedReserved)
+
+	// Once the reservation is gone, its record is forgotten.
+	sync(n)
+	c.Assert(s.controller.missingReservations, HasLen, 0)
+}
+
+// A reservation larger than the confirmed size keeps only the difference counted.
+func (s *NodeControllerSuite) TestUpdateDiskStatusReservedStoragePartiallyConfirmed(c *C) {
+	vol := newVolume(TestVolumeName, 1)
+	eng := newEngineForVolume(vol)
+	r := newReplicaForVolume(vol, eng, TestNode1, TestDiskID1)
+	size := r.Spec.VolumeSize
+
+	node := newNode(TestNode1, TestNamespace, true, longhorn.ConditionStatusTrue, "")
+	node.Status.DiskStatus[TestDiskID1].ReservedStorage = map[string]int64{
+		types.GetReplicaReservedStorageKey(r.Name): 2 * size,
+	}
+	s.initTest(c, &NodeControllerFixture{
+		lhNodes:    map[string]*longhorn.Node{TestNode1: node},
+		lhReplicas: []*longhorn.Replica{r},
+	})
+
+	c.Assert(s.controller.updateDiskStatusSchedulableCondition(node), IsNil)
+	diskStatus := node.Status.DiskStatus[TestDiskID1]
+	c.Assert(diskStatus.ReservedStorage, HasLen, 1)
+	c.Assert(diskStatus.StorageScheduled, Equals, 2*size)
+}
+
+func (s *NodeControllerSuite) TestUpdateDiskStatusReservedStorageAllConfirmed(c *C) {
+	vol := newVolume(TestVolumeName, 1)
+	eng := newEngineForVolume(vol)
+	r := newReplicaForVolume(vol, eng, TestNode1, TestDiskID1)
+
+	node := newNode(TestNode1, TestNamespace, true, longhorn.ConditionStatusTrue, "")
+	node.Status.DiskStatus[TestDiskID1].StorageScheduled = r.Spec.VolumeSize
+	node.Status.DiskStatus[TestDiskID1].ReservedStorage = map[string]int64{
+		types.GetReplicaReservedStorageKey(r.Name): r.Spec.VolumeSize,
+	}
+	s.initTest(c, &NodeControllerFixture{
+		lhNodes:    map[string]*longhorn.Node{TestNode1: node},
+		lhReplicas: []*longhorn.Replica{r},
+	})
+
+	c.Assert(s.controller.updateDiskStatusSchedulableCondition(node), IsNil)
+	diskStatus := node.Status.DiskStatus[TestDiskID1]
+	c.Assert(diskStatus.ReservedStorage, IsNil)
+	c.Assert(diskStatus.StorageScheduled, Equals, r.Spec.VolumeSize)
+	c.Assert(diskStatus.ScheduledReplica, DeepEquals, map[string]int64{r.Name: r.Spec.VolumeSize})
 }

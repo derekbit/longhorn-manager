@@ -499,6 +499,14 @@ func GenerateReplicaNameForVolume(vName string) string {
 	return vName + replicaSuffix + "-" + util.RandomID()
 }
 
+// ReservedStorageKeyPrefixReplica is the key prefix of replica reservations in
+// DiskStatus.ReservedStorage.
+const ReservedStorageKeyPrefixReplica = "replica/"
+
+func GetReplicaReservedStorageKey(replicaName string) string {
+	return ReservedStorageKeyPrefixReplica + replicaName
+}
+
 func GetCronJobNameForRecurringJob(name string) string {
 	return name + recurringSuffix
 }

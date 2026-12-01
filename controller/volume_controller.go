@@ -70,6 +70,11 @@ const (
 
 	initialCloneRetryInterval = 30 * time.Second
 	maxCloneRetry             = 10
+
+	// scheduleReplicaRetryInterval is how soon a volume is retried after
+	// scheduling a replica failed with an error, such as disk reservation
+	// contention.
+	scheduleReplicaRetryInterval = time.Second
 )
 
 type VolumeController struct {
@@ -2732,6 +2737,9 @@ func (c *VolumeController) reconcileVolumeCondition(v *longhorn.Volume, e *longh
 
 	scheduled := true
 	aggregatedScheduledErrs := multierr.NewMultiError()
+	// The failure condition is set only after the loop, so that a scheduling
+	// error returned below leaves the condition untouched.
+	schedulingFailureReason := ""
 	for _, r := range rs {
 		// check whether the replica need to be scheduled
 		if r.Spec.NodeID != "" {
@@ -2750,7 +2758,17 @@ func (c *VolumeController) reconcileVolumeCondition(v *longhorn.Volume, e *longh
 			}
 		}
 
-		scheduledReplica, scheduleErrs := c.scheduler.ScheduleReplica(r, rs, v)
+		scheduledReplica, scheduleErrs, err := c.scheduler.ScheduleReplica(r, rs, v)
+		if err != nil {
+			// The disk may only be busy, so retry soon without reporting a
+			// scheduling failure, and let the rest of the volume sync go on.
+			// The Scheduled condition and the PV annotation are left as they
+			// are until the next pass. Replicas placed earlier in this pass are
+			// still saved by the deferred update in syncVolume.
+			log.WithField("replica", r.Name).WithError(err).Warn("Failed to schedule replica, will retry")
+			c.enqueueVolumeAfter(v, scheduleReplicaRetryInterval)
+			return nil
+		}
 		if scheduleErrs != nil {
 			aggregatedScheduledErrs.AppendMultiError(scheduleErrs)
 		}
@@ -2758,21 +2776,22 @@ func (c *VolumeController) reconcileVolumeCondition(v *longhorn.Volume, e *longh
 		if scheduledReplica == nil {
 			if r.Spec.HardNodeAffinity == "" {
 				log.WithField("replica", r.Name).Debug("Failed to schedule replica")
-				v.Status.Conditions = types.SetCondition(v.Status.Conditions,
-					longhorn.VolumeConditionTypeScheduled, longhorn.ConditionStatusFalse,
-					longhorn.VolumeConditionReasonReplicaSchedulingFailure, "")
+				schedulingFailureReason = longhorn.VolumeConditionReasonReplicaSchedulingFailure
 			} else {
 				log.WithField("replica", r.Name).Debugf("Failed to schedule replica of volume with HardNodeAffinity = %v", r.Spec.HardNodeAffinity)
-				v.Status.Conditions = types.SetCondition(v.Status.Conditions,
-					longhorn.VolumeConditionTypeScheduled, longhorn.ConditionStatusFalse,
-					longhorn.VolumeConditionReasonLocalReplicaSchedulingFailure, "")
+				schedulingFailureReason = longhorn.VolumeConditionReasonLocalReplicaSchedulingFailure
 			}
 			scheduled = false
-			// requeue the volume to retry to schedule the replica after 30s
-			c.enqueueVolumeAfter(v, 30*time.Second)
 		} else {
 			rs[r.Name] = scheduledReplica
 		}
+	}
+	if schedulingFailureReason != "" {
+		v.Status.Conditions = types.SetCondition(v.Status.Conditions,
+			longhorn.VolumeConditionTypeScheduled, longhorn.ConditionStatusFalse,
+			schedulingFailureReason, "")
+		// requeue the volume to retry to schedule the replica after 30s
+		c.enqueueVolumeAfter(v, 30*time.Second)
 	}
 
 	failureMessage := ""

@@ -19,6 +19,8 @@ import (
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	clientset "k8s.io/client-go/kubernetes"
 
+	"github.com/longhorn/go-common-libs/multierr"
+
 	"github.com/longhorn/longhorn-manager/constant"
 	"github.com/longhorn/longhorn-manager/datastore"
 	"github.com/longhorn/longhorn-manager/scheduler"
@@ -562,12 +564,25 @@ func (vbc *VolumeRebuildingController) hasReplicaDiskCandidates(vol *longhorn.Vo
 		return false, nil
 	}
 	newReplica := newReplicaCR(vol, engine, "")
-	replicaDiskCandidates, multiError := vbc.scheduler.FindDiskCandidates(newReplica, rs, vol)
-	if reason := multiError.JoinReasons(); reason != "" {
+	// A pending replica will be placed instead of a new one. Check in its name,
+	// so that its own reservation is not counted against it.
+	names := scheduler.GetPendingReplicaNames(rs)
+	if len(names) == 0 {
+		names = append(names, newReplica.Name)
+	}
+	errs := multierr.NewMultiError()
+	for _, name := range names {
+		newReplica.Name = name
+		replicaDiskCandidates, multiError := vbc.scheduler.FindDiskCandidates(newReplica, rs, vol)
+		if len(replicaDiskCandidates) > 0 {
+			return true, nil
+		}
+		errs.AppendMultiError(multiError)
+	}
+	if reason := errs.JoinReasons(); reason != "" {
 		return false, fmt.Errorf("failed to get replica disk candidates for volume %v: %v", vol.Name, reason)
 	}
-
-	return len(replicaDiskCandidates) > 0, nil
+	return false, nil
 }
 
 func (vbc *VolumeRebuildingController) getVolumeEngine(vol *longhorn.Volume) (*longhorn.Engine, error) {

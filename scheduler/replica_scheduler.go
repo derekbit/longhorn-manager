@@ -10,6 +10,10 @@ import (
 	"github.com/cockroachdb/errors"
 	"github.com/sirupsen/logrus"
 
+	"k8s.io/apimachinery/pkg/util/wait"
+
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+
 	"github.com/longhorn/go-common-libs/multierr"
 
 	"github.com/longhorn/longhorn-manager/datastore"
@@ -29,6 +33,25 @@ const (
 	// - Values between 0 and 1 blend both metrics.
 	rebalanceWeightAlpha = 1.0
 )
+
+const (
+	// maxReservationConflicts bounds the conflicting writes of one disk reservation.
+	maxReservationConflicts = 5
+)
+
+// errReservationContention marks a reservation that kept conflicting with
+// other writers of the same Node.
+var errReservationContention = errors.New("disk reservation contention")
+
+// reservationBackoff bounds the wait for the Node cache to catch up after a
+// conflicting reservation write. The jitter spreads out writers that race on
+// the same Node.
+var reservationBackoff = wait.Backoff{
+	Steps:    6,
+	Duration: 10 * time.Millisecond,
+	Factor:   2.0,
+	Jitter:   0.5,
+}
 
 type ReplicaScheduler struct {
 	ds *datastore.DataStore
@@ -63,67 +86,338 @@ func NewReplicaScheduler(ds *datastore.DataStore) *ReplicaScheduler {
 	return rcScheduler
 }
 
-// ScheduleReplica will return (nil, nil) for unschedulable replica
-func (rcs *ReplicaScheduler) ScheduleReplica(replica *longhorn.Replica, replicas map[string]*longhorn.Replica, volume *longhorn.Volume) (*longhorn.Replica, multierr.MultiError) {
+// ScheduleReplica picks a disk for the replica and reserves the replica size on
+// that disk before assigning it. It returns (nil, errs, nil) when no disk can
+// take the replica, and a non-nil error for API failures or exhausted conflicts.
+func (rcs *ReplicaScheduler) ScheduleReplica(replica *longhorn.Replica, replicas map[string]*longhorn.Replica, volume *longhorn.Volume) (*longhorn.Replica, multierr.MultiError, error) {
 	errs := multierr.NewMultiError()
 
 	// only called when replica is starting for the first time
 	if replica.Spec.NodeID != "" {
 		errs.Append(longhorn.ErrorReplicaScheduleReplicaAlreadyScheduled,
 			fmt.Errorf("replica %v has already been scheduled to node %v", replica.Name, replica.Spec.NodeID))
-		return nil, errs
+		return nil, errs, nil
 	}
 
 	// not to schedule a replica failed and unused before.
 	if replica.Spec.HealthyAt == "" && replica.Spec.FailedAt != "" {
 		errs.Append(longhorn.ErrorReplicaScheduleUnusedFailedReplicaIsNotSupported,
 			fmt.Errorf("failed replica %v cannot be scheduled because it has not been used before", replica.Name))
-		return nil, errs
+		return nil, errs, nil
 	}
 
 	diskCandidates, errs := rcs.FindDiskCandidates(replica, replicas, volume)
 	// there's no disk that fit for current replica
 	if len(diskCandidates) == 0 {
-		return nil, errs
+		return nil, errs, nil
 	}
 
-	// If data locality is set to best-effort, try to schedule at least one replica on the local node.
-	if volume.Spec.DataLocality == longhorn.DataLocalityBestEffort {
-		rcs.scheduleReplicaToDiskOnLocalNode(replica, replicas, volume, diskCandidates)
+	selectors, err := rcs.getVolumeSelectors(volume)
+	if err != nil {
+		return nil, nil, err
 	}
 
-	// Data locality is not best-effort, or a local replica already exists, or there are no valid disk candidates on the local node.
-	if replica.Spec.NodeID == "" {
-		rcs.scheduleReplicaToDisk(replica, diskCandidates)
+	rejectedDisks := map[string]struct{}{}
+	reserveErrs := multierr.NewMultiError()
+	var contentionErr error
+	// reserveFromCandidates tries the candidates in balance order and returns
+	// the first disk whose reservation succeeds. Rejected disks are recorded
+	// in rejectedDisks. A node under contention is only skipped in this call.
+	reserveFromCandidates := func(candidates map[string]*Disk) (*Disk, error) {
+		candidates = maps.Clone(candidates)
+		for uuid := range rejectedDisks {
+			delete(candidates, uuid)
+		}
+		for range len(candidates) {
+			if len(candidates) == 0 {
+				break
+			}
+			disk := rcs.getDiskWithMostBalanceScore(candidates, replica.Spec.VolumeSize)
+			if disk == nil {
+				return nil, nil
+			}
+			reserved, diskPath, err := rcs.reserveReplicaOnDisk(disk.NodeID, disk.DiskUUID, replica, volume, selectors, reserveErrs)
+			if err != nil {
+				if !errors.Is(err, errReservationContention) {
+					return nil, err
+				}
+				contentionErr = err
+				delete(candidates, disk.DiskUUID)
+				// The conflicts are on the Node object, so its other disks would
+				// conflict too, except a disk that already holds this replica's
+				// reservation, which needs no write.
+				for uuid, d := range candidates {
+					if d.NodeID != disk.NodeID {
+						continue
+					}
+					if prev := getReplicaReservedOrScheduledSize(d.DiskStatus, replica.Name); prev > 0 && prev >= replica.Spec.VolumeSize {
+						continue
+					}
+					delete(candidates, uuid)
+				}
+				continue
+			}
+			if reserved {
+				// Use the disk path seen by the successful reservation.
+				reservedDisk := *disk
+				reservedDisk.Path = diskPath
+				return &reservedDisk, nil
+			}
+			rejectedDisks[disk.DiskUUID] = struct{}{}
+			delete(candidates, disk.DiskUUID)
+		}
+		return nil, nil
 	}
 
-	return replica, nil
+	for {
+		rejectedCount := len(rejectedDisks)
+
+		var disk *Disk
+		// If data locality is set to best-effort, try to schedule at least one replica on the local node.
+		if volume.Spec.DataLocality == longhorn.DataLocalityBestEffort {
+			if disk, err = reserveFromCandidates(rcs.getDiskCandidatesOnLocalNode(replica, replicas, volume, diskCandidates)); err != nil {
+				return nil, nil, err
+			}
+		}
+
+		// Data locality is not best-effort, or a local replica already exists, or there are no valid disk candidates on the local node.
+		if disk == nil && contentionErr == nil {
+			if disk, err = reserveFromCandidates(diskCandidates); err != nil {
+				return nil, nil, err
+			}
+		}
+
+		if disk != nil {
+			rcs.assignReplicaToDisk(replica, disk)
+			return replica, nil, nil
+		}
+
+		// A preferred disk is only busy, not full. Retry later instead of
+		// falling back to a less preferred disk.
+		if contentionErr != nil {
+			return nil, nil, contentionErr
+		}
+
+		// Every candidate was rejected because the cache changed since they
+		// were found. Find the candidates again without the rejected disks,
+		// so the replica can fall back to lower soft anti-affinity tiers.
+		// Each round rejects at least one more disk, so the loop ends.
+		if len(rejectedDisks) == rejectedCount {
+			return nil, reserveErrs, nil
+		}
+		if diskCandidates, errs = rcs.findDiskCandidates(replica, replicas, volume, rejectedDisks); len(diskCandidates) == 0 {
+			reserveErrs.AppendMultiError(errs)
+			return nil, reserveErrs, nil
+		}
+	}
 }
 
-// If no replicas are scheduled on the local node, try to schedule one there.
-// The local node refers to the node where the volume is attached.
-func (rcs *ReplicaScheduler) scheduleReplicaToDiskOnLocalNode(replica *longhorn.Replica, replicas map[string]*longhorn.Replica, volume *longhorn.Volume, diskCandidates map[string]*Disk) {
+// getDiskCandidatesOnLocalNode returns the disk candidates on the local node if
+// no healthy replica is scheduled there yet. The local node refers to the node
+// where the volume is attached.
+func (rcs *ReplicaScheduler) getDiskCandidatesOnLocalNode(replica *longhorn.Replica, replicas map[string]*longhorn.Replica, volume *longhorn.Volume, diskCandidates map[string]*Disk) map[string]*Disk {
+	diskCandidatesOnLocalNode := map[string]*Disk{}
+
 	localNodeID := volume.Spec.NodeID
 	if localNodeID == "" {
 		logrus.Warnf("Failed to schedule replica %s on local node because volume %s is not attached", replica.Name, volume.Name)
-		return
+		return diskCandidatesOnLocalNode
 	}
 	// See if any healthy replicas are already scheduled on the local node.
 	for _, r := range replicas {
 		if r.Spec.NodeID == localNodeID && r.Spec.FailedAt == "" {
-			return
+			return diskCandidatesOnLocalNode
 		}
 	}
 	// No replicas found on the local node, so try to schedule this replica on the local node.
-	diskCandidatesOnLocalNode := map[string]*Disk{}
-	for diskName, disk := range diskCandidates {
+	for diskUUID, disk := range diskCandidates {
 		if disk.NodeID == localNodeID {
-			diskCandidatesOnLocalNode[diskName] = disk
+			diskCandidatesOnLocalNode[diskUUID] = disk
 		}
 	}
-	if len(diskCandidatesOnLocalNode) > 0 {
-		rcs.scheduleReplicaToDisk(replica, diskCandidatesOnLocalNode)
+	return diskCandidatesOnLocalNode
+}
+
+// volumeSelectors holds the node and disk selectors a volume's replicas must match.
+type volumeSelectors struct {
+	allowEmptyNodeSelectorVolume bool
+	allowEmptyDiskSelectorVolume bool
+	biNodeSelector               []string
+	biDiskSelector               []string
+}
+
+func (rcs *ReplicaScheduler) getVolumeSelectors(volume *longhorn.Volume) (*volumeSelectors, error) {
+	allowEmptyNodeSelectorVolume, err := rcs.ds.GetSettingAsBool(types.SettingNameAllowEmptyNodeSelectorVolume)
+	if err != nil {
+		return nil, errors.Wrapf(err, "failed to get %v setting", types.SettingNameAllowEmptyNodeSelectorVolume)
 	}
+	allowEmptyDiskSelectorVolume, err := rcs.ds.GetSettingAsBool(types.SettingNameAllowEmptyDiskSelectorVolume)
+	if err != nil {
+		return nil, errors.Wrapf(err, "failed to get %v setting", types.SettingNameAllowEmptyDiskSelectorVolume)
+	}
+	selectors := &volumeSelectors{
+		allowEmptyNodeSelectorVolume: allowEmptyNodeSelectorVolume,
+		allowEmptyDiskSelectorVolume: allowEmptyDiskSelectorVolume,
+		biNodeSelector:               []string{},
+		biDiskSelector:               []string{},
+	}
+	if volume.Spec.BackingImage != "" {
+		bi, err := rcs.ds.GetBackingImageRO(volume.Spec.BackingImage)
+		if err != nil {
+			return nil, errors.Wrapf(err, "failed to get backing image %v", volume.Spec.BackingImage)
+		}
+		selectors.biNodeSelector = bi.Spec.NodeSelector
+		selectors.biDiskSelector = bi.Spec.DiskSelector
+	}
+	return selectors, nil
+}
+
+// reserveReplicaOnDisk reserves the replica size on the disk with a
+// compare-and-swap update of the Node status. The Node is read from the
+// informer cache, and the write carries its resourceVersion, so a write based
+// on a stale copy fails with a conflict. Every committed reservation has
+// therefore been checked against the latest scheduled storage on the disk.
+//
+// It returns true and the disk path when the reservation is committed or
+// already exists. It returns false and appends the reason to rejectErrs when
+// the disk cannot take the replica. A non-nil error means an API failure or
+// exhausted conflicts.
+func (rcs *ReplicaScheduler) reserveReplicaOnDisk(nodeName, diskUUID string, replica *longhorn.Replica, volume *longhorn.Volume,
+	selectors *volumeSelectors, rejectErrs multierr.MultiError) (bool, string, error) {
+	key := types.GetReplicaReservedStorageKey(replica.Name)
+	size := replica.Spec.VolumeSize
+
+	reject := func(reason string, err error) (bool, string, error) {
+		rejectErrs.Append(reason, err)
+		return false, "", nil
+	}
+
+	for attempt := 1; ; attempt++ {
+		node, err := rcs.ds.GetNode(nodeName)
+		if err != nil {
+			if datastore.ErrorIsNotFound(err) {
+				return reject(longhorn.ErrorReplicaScheduleNodeUnavailable,
+					fmt.Errorf("node %v not found when reserving replica %v", nodeName, replica.Name))
+			}
+			return false, "", errors.Wrapf(err, "failed to get node %v", nodeName)
+		}
+
+		if !isNodeSchedulable(node) {
+			return reject(longhorn.ErrorReplicaScheduleNodeUnavailable,
+				fmt.Errorf("node %v is not schedulable when reserving replica %v", nodeName, replica.Name))
+		}
+		if len(volume.Spec.TopologyRequirement) > 0 && !types.NodeMatchesTopologyRequirement(node, volume.Spec.TopologyRequirement) {
+			return reject(longhorn.ErrorReplicaScheduleTopologyNotSatisfied,
+				fmt.Errorf("node %v does not match the topology requirement of volume %v", nodeName, volume.Name))
+		}
+		if !types.IsSelectorsInTags(node.Spec.Tags, volume.Spec.NodeSelector, selectors.allowEmptyNodeSelectorVolume) ||
+			(volume.Spec.BackingImage != "" && !types.IsSelectorsInTags(node.Spec.Tags, selectors.biNodeSelector, selectors.allowEmptyNodeSelectorVolume)) {
+			return reject(longhorn.ErrorReplicaScheduleTagsNotFulfilled,
+				fmt.Errorf("node %v tags %v do not match the selectors of volume %v", nodeName, node.Spec.Tags, volume.Name))
+		}
+
+		diskName, diskStatus := "", (*longhorn.DiskStatus)(nil)
+		for name, status := range node.Status.DiskStatus {
+			if status != nil && status.DiskUUID == diskUUID {
+				diskName, diskStatus = name, status
+				break
+			}
+		}
+		diskSpec, diskSpecExists := node.Spec.Disks[diskName]
+		if diskStatus == nil || !diskSpecExists {
+			return reject(longhorn.ErrorReplicaScheduleDiskNotFound,
+				fmt.Errorf("disk %v not found on node %v when reserving replica %v", diskUUID, nodeName, replica.Name))
+		}
+		if types.GetCondition(diskStatus.Conditions, longhorn.DiskConditionTypeSchedulable).Status != longhorn.ConditionStatusTrue {
+			return reject(longhorn.ErrorReplicaScheduleDiskUnavailable,
+				fmt.Errorf("disk %v on node %v is not schedulable when reserving replica %v", diskName, nodeName, replica.Name))
+		}
+		if eligible, reason, msg := rcs.IsDiskEligibleForVolume(diskSpec, diskStatus, volume, selectors.allowEmptyDiskSelectorVolume, selectors.biDiskSelector); !eligible {
+			return reject(reason, fmt.Errorf("disk %v on node %v: %v", diskName, nodeName, msg))
+		}
+
+		prev := getReplicaReservedOrScheduledSize(diskStatus, replica.Name)
+		if prev > 0 && prev >= size {
+			return true, diskSpec.Path, nil
+		}
+
+		info, err := rcs.GetDiskSchedulingInfo(diskSpec, diskStatus)
+		if err != nil {
+			return false, "", errors.Wrapf(err, "failed to get disk scheduling info for disk %v on node %v", diskName, nodeName)
+		}
+		info.StorageScheduled -= prev
+		if isSchedulable, msg := rcs.IsSchedulableToDisk(size, volume.Status.ActualSize, info); !isSchedulable {
+			return reject(longhorn.ErrorReplicaScheduleInsufficientStorage,
+				fmt.Errorf("disk %v on node %v does not have enough storage available for replica %v with size %v: %v",
+					diskName, nodeName, replica.Name, size, msg))
+		}
+
+		if diskStatus.ReservedStorage == nil {
+			diskStatus.ReservedStorage = map[string]int64{}
+		}
+		diskStatus.ReservedStorage[key] = size
+		diskStatus.StorageScheduled += size - prev
+		_, err = rcs.ds.UpdateNodeStatus(node)
+		if err == nil {
+			return true, diskSpec.Path, nil
+		}
+		if datastore.ErrorIsNotFound(err) {
+			return reject(longhorn.ErrorReplicaScheduleNodeUnavailable,
+				fmt.Errorf("node %v not found when reserving replica %v", nodeName, replica.Name))
+		}
+		if !apierrors.IsConflict(err) {
+			return false, "", errors.Wrapf(err, "failed to reserve %v bytes on disk %v of node %v for replica %v", size, diskUUID, nodeName, replica.Name)
+		}
+		if attempt >= maxReservationConflicts {
+			return false, "", errors.Wrapf(errReservationContention, "failed to reserve %v bytes on disk %v of node %v for replica %v after %v conflicts: %v",
+				size, diskUUID, nodeName, replica.Name, attempt, err)
+		}
+
+		// Another writer updated the Node. Wait for the cache to show a newer
+		// version before checking again, since retrying on the same version
+		// would only conflict again.
+		if err := rcs.waitForNodeCacheChange(nodeName, node.ResourceVersion); err != nil {
+			return false, "", errors.Wrapf(errReservationContention, "failed to reserve %v bytes on disk %v of node %v for replica %v: node cache did not catch up after a conflict: %v",
+				size, diskUUID, nodeName, replica.Name, err)
+		}
+	}
+}
+
+// waitForNodeCacheChange waits until the cached Node has a resourceVersion
+// different from the given one.
+func (rcs *ReplicaScheduler) waitForNodeCacheChange(nodeName, resourceVersion string) error {
+	// The cache may already show the winning write, e.g. of another worker of
+	// this manager. Sleep first, so that the losers do not retry in lockstep.
+	time.Sleep(wait.Jitter(reservationBackoff.Duration, reservationBackoff.Jitter))
+	return wait.ExponentialBackoff(reservationBackoff, func() (bool, error) {
+		node, err := rcs.ds.GetNodeRO(nodeName)
+		if err != nil {
+			// Let the next attempt handle the error.
+			return true, nil
+		}
+		return node.ResourceVersion != resourceVersion, nil
+	})
+}
+
+// GetPendingReplicaNames returns the names of the replicas that wait for a
+// disk. Such a replica may already hold a reservation, so a check for a
+// hypothetical new replica of the volume should be done in its name.
+func GetPendingReplicaNames(replicas map[string]*longhorn.Replica) []string {
+	names := []string{}
+	for _, r := range replicas {
+		if r.Spec.NodeID == "" && r.Spec.FailedAt == "" && r.DeletionTimestamp == nil {
+			names = append(names, r.Name)
+		}
+	}
+	slices.Sort(names)
+	return names
+}
+
+// getReplicaReservedOrScheduledSize returns the bytes the disk already accounts
+// for the replica, either as a pending reservation or as a confirmed replica.
+func getReplicaReservedOrScheduledSize(diskStatus *longhorn.DiskStatus, replicaName string) int64 {
+	return max(diskStatus.ReservedStorage[types.GetReplicaReservedStorageKey(replicaName)],
+		diskStatus.ScheduledReplica[replicaName])
 }
 
 // FindDiskCandidates identifies suitable disks on eligible nodes for the replica.
@@ -137,6 +431,11 @@ func (rcs *ReplicaScheduler) scheduleReplicaToDiskOnLocalNode(replica *longhorn.
 // - Map of disk candidates (disk UUID to Disk).
 // - MultiError for non-fatal errors encountered.
 func (rcs *ReplicaScheduler) FindDiskCandidates(replica *longhorn.Replica, replicas map[string]*longhorn.Replica, volume *longhorn.Volume) (map[string]*Disk, multierr.MultiError) {
+	return rcs.findDiskCandidates(replica, replicas, volume, nil)
+}
+
+// findDiskCandidates is FindDiskCandidates ignoring the disks in excludedDisks.
+func (rcs *ReplicaScheduler) findDiskCandidates(replica *longhorn.Replica, replicas map[string]*longhorn.Replica, volume *longhorn.Volume, excludedDisks map[string]struct{}) (map[string]*Disk, multierr.MultiError) {
 	errs := multierr.NewMultiError()
 
 	nodes, err := rcs.ListSchedulableNodes(volume.Spec.DataEngine)
@@ -198,7 +497,14 @@ func (rcs *ReplicaScheduler) FindDiskCandidates(replica *longhorn.Replica, repli
 		nodeDisksMap[node.Name] = disks
 	}
 
-	return rcs.getDiskCandidates(nodeCandidates, nodeDisksMap, replicas, volume, true, false)
+	// Only a replica being scheduled may already hold a reservation that must
+	// not be counted against itself.
+	schedulingReplicaName := ""
+	if replica.Spec.NodeID == "" {
+		schedulingReplicaName = replica.Name
+	}
+
+	return rcs.getDiskCandidates(nodeCandidates, nodeDisksMap, replicas, volume, schedulingReplicaName, excludedDisks, true, false)
 }
 
 // buildLinkedCloneSrcNodeDiskMap returns a map of nodeID → diskID for healthy
@@ -371,6 +677,8 @@ func (rcs *ReplicaScheduler) getDiskCandidates(nodeInfo map[string]*longhorn.Nod
 	nodeDisksMap map[string]map[string]struct{},
 	replicas map[string]*longhorn.Replica,
 	volume *longhorn.Volume,
+	schedulingReplicaName string,
+	excludedDisks map[string]struct{},
 	requireSchedulingCheck, ignoreFailedReplicas bool) (map[string]*Disk, multierr.MultiError) {
 
 	errs := multierr.NewMultiError()
@@ -439,7 +747,7 @@ func (rcs *ReplicaScheduler) getDiskCandidates(nodeInfo map[string]*longhorn.Nod
 
 		for _, node := range nodes {
 			diskCandidatesFromNode, filterNodeDiskErrs := rcs.filterNodeDisksForReplica(node, nodeDisksMap[node.Name], replicas,
-				volume, requireSchedulingCheck, biDiskSelector)
+				volume, schedulingReplicaName, excludedDisks, requireSchedulingCheck, biDiskSelector)
 			for k, v := range diskCandidatesFromNode {
 				diskCandidates[k] = v
 			}
@@ -577,7 +885,7 @@ func (rcs *ReplicaScheduler) getDiskCandidates(nodeInfo map[string]*longhorn.Nod
 	return map[string]*Disk{}, errs
 }
 
-func (rcs *ReplicaScheduler) filterNodeDisksForReplica(node *longhorn.Node, disks map[string]struct{}, replicas map[string]*longhorn.Replica, volume *longhorn.Volume, requireSchedulingCheck bool, biDiskSelector []string) (preferredDisks map[string]*Disk, errs multierr.MultiError) {
+func (rcs *ReplicaScheduler) filterNodeDisksForReplica(node *longhorn.Node, disks map[string]struct{}, replicas map[string]*longhorn.Replica, volume *longhorn.Volume, schedulingReplicaName string, excludedDisks map[string]struct{}, requireSchedulingCheck bool, biDiskSelector []string) (preferredDisks map[string]*Disk, errs multierr.MultiError) {
 	errs = multierr.NewMultiError()
 	preferredDisks = map[string]*Disk{}
 
@@ -596,6 +904,10 @@ func (rcs *ReplicaScheduler) filterNodeDisksForReplica(node *longhorn.Node, disk
 
 	// find disk that fit for current replica
 	for diskUUID := range disks {
+		// The reason an excluded disk was rejected is already reported by the caller.
+		if _, excluded := excludedDisks[diskUUID]; excluded {
+			continue
+		}
 		var diskName string
 		var diskSpec longhorn.DiskSpec
 		var diskStatus *longhorn.DiskStatus
@@ -634,15 +946,27 @@ func (rcs *ReplicaScheduler) filterNodeDisksForReplica(node *longhorn.Node, disk
 
 			// account for replicas already assigned to this disk in the current
 			// scheduling cycle to prevent over-scheduling on the same disk.
+			// Reserved replicas are already included in StorageScheduled.
 			var storageScheduled int64
 			for rName, r := range replicas {
 				_, ok := scheduledReplica[rName]
-				if !ok && r.Spec.NodeID != "" && r.Spec.NodeID == node.Name && r.Spec.DiskID == diskUUID {
+				_, reserved := diskStatus.ReservedStorage[types.GetReplicaReservedStorageKey(rName)]
+				if !ok && !reserved && r.Spec.NodeID != "" && r.Spec.NodeID == node.Name && r.Spec.DiskID == diskUUID {
 					storageScheduled += r.Spec.VolumeSize
 				}
 			}
-			if storageScheduled > 0 {
-				info.StorageScheduled += storageScheduled
+			// A retried replica must not count its own earlier reservation.
+			delta := storageScheduled
+			if schedulingReplicaName != "" {
+				delta -= getReplicaReservedOrScheduledSize(diskStatus, schedulingReplicaName)
+			}
+			// Use a copy so the balance score sees the same value and the
+			// node object, which may be filtered again, is left untouched.
+			if delta != 0 {
+				info.StorageScheduled += delta
+				diskStatusCopy := *diskStatus
+				diskStatusCopy.StorageScheduled += delta
+				diskStatus = &diskStatusCopy
 			}
 			if isSchedulableToDisk, _ := rcs.IsSchedulableToDisk(volume.Spec.Size, volume.Status.ActualSize, info); !isSchedulableToDisk {
 				errs.Append(longhorn.ErrorReplicaScheduleInsufficientStorage,
@@ -705,20 +1029,7 @@ func (rcs *ReplicaScheduler) ListSchedulableNodes(dataEngine longhorn.DataEngine
 	scheduledNode := map[string]*longhorn.Node{}
 
 	for _, node := range nodeInfo {
-		if node == nil || node.DeletionTimestamp != nil {
-			continue
-		}
-
-		nodeReadyCondition := types.GetCondition(node.Status.Conditions, longhorn.NodeConditionTypeReady)
-		nodeSchedulableCondition := types.GetCondition(node.Status.Conditions, longhorn.NodeConditionTypeSchedulable)
-
-		if nodeReadyCondition.Status != longhorn.ConditionStatusTrue {
-			continue
-		}
-		if nodeSchedulableCondition.Status != longhorn.ConditionStatusTrue {
-			continue
-		}
-		if !node.Spec.AllowScheduling {
+		if !isNodeSchedulable(node) {
 			continue
 		}
 		// Exclude nodes where the data engine is disabled.
@@ -739,9 +1050,22 @@ func (rcs *ReplicaScheduler) ListSchedulableNodes(dataEngine longhorn.DataEngine
 	return scheduledNode, nil
 }
 
-func (rcs *ReplicaScheduler) scheduleReplicaToDisk(replica *longhorn.Replica, diskCandidates map[string]*Disk) {
-	disk := rcs.getDiskWithMostBalanceScore(diskCandidates, replica.Spec.VolumeSize)
+// isNodeSchedulable returns true if the node is not being deleted, allows
+// scheduling, and is ready and schedulable.
+func isNodeSchedulable(node *longhorn.Node) bool {
+	if node == nil || node.DeletionTimestamp != nil {
+		return false
+	}
+	if !node.Spec.AllowScheduling {
+		return false
+	}
+	if types.GetCondition(node.Status.Conditions, longhorn.NodeConditionTypeReady).Status != longhorn.ConditionStatusTrue {
+		return false
+	}
+	return types.GetCondition(node.Status.Conditions, longhorn.NodeConditionTypeSchedulable).Status == longhorn.ConditionStatusTrue
+}
 
+func (rcs *ReplicaScheduler) assignReplicaToDisk(replica *longhorn.Replica, disk *Disk) {
 	replica.Spec.NodeID = disk.NodeID
 	replica.Spec.DiskID = disk.DiskUUID
 	replica.Spec.DiskPath = disk.Path
@@ -1058,7 +1382,7 @@ func (rcs *ReplicaScheduler) CheckAndReuseFailedReplica(replicas map[string]*lon
 
 	// Call getDiskCandidates with ignoreFailedReplicas == true since we want the list of candidates to include disks
 	// that already contain a failed replica.
-	diskCandidates, _ := rcs.getDiskCandidates(availableNodesInfo, availableNodeDisksMap, replicas, volume, false, true)
+	diskCandidates, _ := rcs.getDiskCandidates(availableNodesInfo, availableNodeDisksMap, replicas, volume, "", nil, false, true)
 
 	var reusedReplica *longhorn.Replica
 	for _, suggestDisk := range diskCandidates {
@@ -1611,7 +1935,20 @@ func (rcs *ReplicaScheduler) GetReadyNodeForVolumeAttach(volume *longhorn.Volume
 			},
 		},
 	}
-	diskCandidates, errs := rcs.FindDiskCandidates(syntheticReplica, replicas, volume)
+	// Stand in for each pending replica of the volume in turn, so that its own
+	// reservation is not counted against it.
+	syntheticNames := GetPendingReplicaNames(replicas)
+	if len(syntheticNames) == 0 {
+		syntheticNames = append(syntheticNames, "")
+	}
+	diskCandidates := map[string]*Disk{}
+	errs := multierr.NewMultiError()
+	for _, name := range syntheticNames {
+		syntheticReplica.Name = name
+		candidates, candidateErrs := rcs.FindDiskCandidates(syntheticReplica, replicas, volume)
+		maps.Copy(diskCandidates, candidates)
+		errs.AppendMultiError(candidateErrs)
+	}
 	if len(diskCandidates) == 0 {
 		// Propagate genuine datastore/client failures.
 		if clientErrs := errs[longhorn.ErrorReplicaScheduleLonghornClientOperationFailed]; len(clientErrs) > 0 {

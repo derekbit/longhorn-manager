@@ -5082,3 +5082,190 @@ func (s *TestSuite) TestSyncV2VolumeImageFollowsRunningImage(c *C) {
 		c.Assert(isV1VolumeUpgrading(f.volume), Equals, false)
 	}
 }
+
+// recordVolumeDelays makes the controller record delayed requeues.
+func recordVolumeDelays(vc *VolumeController) *delayRecordingQueue {
+	queue := &delayRecordingQueue{
+		TypedRateLimitingInterface: workqueue.NewTypedRateLimitingQueue[any](workqueue.DefaultTypedControllerRateLimiter[any]()),
+		delayed:                    map[any]time.Duration{},
+	}
+	vc.queue = queue
+	return queue
+}
+
+// setupReservationTestInfra creates a volume controller and three schedulable
+// nodes with one disk each.
+func setupReservationTestInfra(c *C) (*VolumeController, *lhfake.Clientset, *fake.Clientset, *util.InformerFactories) {
+	kubeClient := fake.NewSimpleClientset()                    // nolint: staticcheck
+	lhClient := lhfake.NewSimpleClientset()                    // nolint: staticcheck
+	extensionsClient := apiextensionsfake.NewSimpleClientset() // nolint: staticcheck
+	informerFactories := util.NewInformerFactories(TestNamespace, kubeClient, lhClient, controller.NoResyncPeriodFunc())
+
+	vc, err := newTestVolumeController(lhClient, kubeClient, extensionsClient, informerFactories, TestOwnerID1)
+	c.Assert(err, IsNil)
+
+	lhInformers := informerFactories.LhInformerFactory.Longhorn().V1beta2()
+	ei := newEngineImage(TestEngineImage, longhorn.EngineImageStateDeployed)
+	for _, nodeName := range []string{TestNode1, TestNode2, "test-node-name-3"} {
+		ei.Status.NodeDeploymentMap[nodeName] = true
+
+		node := newNode(nodeName, TestNamespace, true, longhorn.ConditionStatusTrue, "")
+		node.Status.DiskStatus[TestDiskID1].DiskUUID = nodeName + "-disk"
+		createdNode, err := lhClient.LonghornV1beta2().Nodes(TestNamespace).Create(context.TODO(), node, metav1.CreateOptions{})
+		c.Assert(err, IsNil)
+		c.Assert(lhInformers.Nodes().Informer().GetIndexer().Add(createdNode), IsNil)
+
+		im := newInstanceManager(TestInstanceManagerName+"-"+nodeName, longhorn.InstanceManagerStateRunning,
+			TestOwnerID1, nodeName, TestIP1,
+			map[string]longhorn.InstanceProcess{}, map[string]longhorn.InstanceProcess{}, map[string]longhorn.InstanceProcess{},
+			longhorn.DataEngineTypeV1, TestInstanceManagerImage, false)
+		createdIM, err := lhClient.LonghornV1beta2().InstanceManagers(TestNamespace).Create(context.TODO(), im, metav1.CreateOptions{})
+		c.Assert(err, IsNil)
+		c.Assert(lhInformers.InstanceManagers().Informer().GetIndexer().Add(createdIM), IsNil)
+	}
+	createdEI, err := lhClient.LonghornV1beta2().EngineImages(TestNamespace).Create(context.TODO(), ei, metav1.CreateOptions{})
+	c.Assert(err, IsNil)
+	c.Assert(lhInformers.EngineImages().Informer().GetIndexer().Add(createdEI), IsNil)
+
+	settings := map[string]string{
+		string(types.SettingNameDefaultEngineImage):          TestEngineImage,
+		string(types.SettingNameDefaultInstanceManagerImage): TestInstanceManagerImage,
+		string(types.SettingNameReplicaSoftAntiAffinity):     "false",
+	}
+	for name, value := range settings {
+		setting, err := lhClient.LonghornV1beta2().Settings(TestNamespace).Create(context.TODO(),
+			initSettingsNameValue(name, value), metav1.CreateOptions{})
+		c.Assert(err, IsNil)
+		c.Assert(lhInformers.Settings().Informer().GetIndexer().Add(setting), IsNil)
+	}
+	return vc, lhClient, kubeClient, informerFactories
+}
+
+// When a reservation keeps hitting conflicts, reconcileVolumeCondition must
+// keep the replicas placed earlier in the sync, retry the volume soon, let the
+// rest of the sync go on, and must not report a scheduling failure.
+func (s *TestSuite) TestReconcileVolumeConditionReservationConflictsExhausted(c *C) {
+	vc, lhClient, kubeClient, informerFactories := setupReservationTestInfra(c)
+
+	// The first two reservations succeed. Every later one loses to another
+	// writer, which advances the Node in the cache.
+	nodeIndexer := informerFactories.LhInformerFactory.Longhorn().V1beta2().Nodes().Informer().GetIndexer()
+	nodeUpdates := 0
+	lhClient.PrependReactor("update", "nodes", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		nodeUpdates++
+		if nodeUpdates <= 2 {
+			return false, nil, nil
+		}
+		name := action.(k8stesting.UpdateAction).GetObject().(*longhorn.Node).Name
+		obj, exists, err := nodeIndexer.GetByKey(TestNamespace + "/" + name)
+		c.Assert(err, IsNil)
+		c.Assert(exists, Equals, true)
+		node := obj.(*longhorn.Node).DeepCopy()
+		node.ResourceVersion = strconv.Itoa(nodeUpdates)
+		c.Assert(nodeIndexer.Update(node), IsNil)
+		return true, nil, apierrors.NewConflict(longhorn.Resource("nodes"), name, fmt.Errorf("injected conflict"))
+	})
+
+	v := newVolume(TestVolumeName, 3)
+	v.Status.KubernetesStatus.PVName = "test-pv"
+	pv, err := kubeClient.CoreV1().PersistentVolumes().Create(context.TODO(),
+		&corev1.PersistentVolume{ObjectMeta: metav1.ObjectMeta{Name: "test-pv"}}, metav1.CreateOptions{})
+	c.Assert(err, IsNil)
+	c.Assert(informerFactories.KubeInformerFactory.Core().V1().PersistentVolumes().Informer().GetIndexer().Add(pv), IsNil)
+
+	e := newEngineForVolume(v)
+	rs := map[string]*longhorn.Replica{}
+	for range 3 {
+		r := newReplicaForVolume(v, e, "", "")
+		rs[r.Name] = r
+	}
+
+	queue := recordVolumeDelays(vc)
+	defer queue.ShutDown()
+	err = vc.reconcileVolumeCondition(v, e, rs, logrus.NewEntry(logrus.StandardLogger()))
+	c.Assert(err, IsNil)
+	c.Assert(queue.delayed, HasLen, 1)
+	for _, delay := range queue.delayed {
+		c.Assert(delay, Equals, scheduleReplicaRetryInterval)
+	}
+
+	placed := 0
+	for _, r := range rs {
+		if r.Spec.NodeID != "" {
+			placed++
+		}
+	}
+	c.Assert(placed, Equals, 2)
+	c.Assert(nodeUpdates, Equals, 2+5)
+
+	scheduledCondition := types.GetCondition(v.Status.Conditions, longhorn.VolumeConditionTypeScheduled)
+	c.Assert(scheduledCondition.Status, Equals, longhorn.ConditionStatusTrue)
+
+	pv, err = kubeClient.CoreV1().PersistentVolumes().Get(context.TODO(), "test-pv", metav1.GetOptions{})
+	c.Assert(err, IsNil)
+	_, annotated := pv.Annotations[types.PVAnnotationLonghornVolumeSchedulingError]
+	c.Assert(annotated, Equals, false)
+}
+
+// A replica that cannot be scheduled must not set Scheduled=False when another
+// replica returns an error in the same pass. Map iteration order is random,
+// so repeating the pass covers both orders.
+func (s *TestSuite) TestReconcileVolumeConditionMixedSchedulingFailureAndError(c *C) {
+	vc, lhClient, _, _ := setupReservationTestInfra(c)
+	lhClient.PrependReactor("update", "nodes", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, apierrors.NewInternalError(fmt.Errorf("injected error"))
+	})
+
+	for range 20 {
+		v := newVolume(TestVolumeName, 2)
+		e := newEngineForVolume(v)
+		unscheduled := newReplicaForVolume(v, e, "", "")
+		unscheduled.Spec.FailedAt = getTestNow()
+		erroring := newReplicaForVolume(v, e, "", "")
+		rs := map[string]*longhorn.Replica{unscheduled.Name: unscheduled, erroring.Name: erroring}
+
+		err := vc.reconcileVolumeCondition(v, e, rs, logrus.NewEntry(logrus.StandardLogger()))
+		c.Assert(err, IsNil)
+		scheduledCondition := types.GetCondition(v.Status.Conditions, longhorn.VolumeConditionTypeScheduled)
+		c.Assert(scheduledCondition.Status, Equals, longhorn.ConditionStatusTrue)
+	}
+}
+
+// The offline rebuild precheck checks in the name of a pending replica, so the
+// replica's own reservation does not make its disk look full.
+func (s *TestSuite) TestHasReplicaDiskCandidatesCreditsPendingReplica(c *C) {
+	vc, lhClient, kubeClient, informerFactories := setupReservationTestInfra(c)
+	lhInformers := informerFactories.LhInformerFactory.Longhorn().V1beta2()
+
+	v := newVolume(TestVolumeName, 1)
+	v.Status.CurrentImage = TestEngineImage
+	e := newEngineForVolume(v)
+	createdEngine, err := lhClient.LonghornV1beta2().Engines(TestNamespace).Create(context.TODO(), e, metav1.CreateOptions{})
+	c.Assert(err, IsNil)
+	c.Assert(lhInformers.Engines().Informer().GetIndexer().Add(createdEngine), IsNil)
+	pending := newReplicaForVolume(v, e, "", "")
+	rs := map[string]*longhorn.Replica{pending.Name: pending}
+
+	// Only the pending replica's own reservation fills disk 1; the other disks are full.
+	nodeIndexer := lhInformers.Nodes().Informer().GetIndexer()
+	for _, obj := range nodeIndexer.List() {
+		node := obj.(*longhorn.Node).DeepCopy()
+		diskStatus := node.Status.DiskStatus[TestDiskID1]
+		diskStatus.StorageScheduled = TestDiskSize
+		if node.Name == TestNode1 {
+			diskStatus.ReservedStorage = map[string]int64{types.GetReplicaReservedStorageKey(pending.Name): v.Spec.Size}
+		}
+		c.Assert(nodeIndexer.Update(node), IsNil)
+	}
+
+	vbc, err := NewVolumeRebuildingController(logrus.StandardLogger(), vc.ds, scheme.Scheme, kubeClient, TestOwnerID1, TestNamespace)
+	c.Assert(err, IsNil)
+
+	ok, err := vbc.hasReplicaDiskCandidates(v, rs)
+	c.Assert(err, IsNil)
+	c.Assert(ok, Equals, true)
+
+	// Without a pending replica, a new replica does not fit.
+	ok, _ = vbc.hasReplicaDiskCandidates(v, map[string]*longhorn.Replica{})
+	c.Assert(ok, Equals, false)
+}

@@ -47,6 +47,11 @@ const (
 	unknownDiskID = "UNKNOWN_DISKID"
 
 	snapshotChangeEventQueueMax = 1048576
+
+	// reservationMissingReplicaGracePeriod is how long the replica of a disk
+	// reservation must be missing from the replica cache before the
+	// reservation is dropped.
+	reservationMissingReplicaGracePeriod = 2 * time.Minute
 )
 
 type NodeController struct {
@@ -75,6 +80,14 @@ type NodeController struct {
 	topologyLabelsChecker TopologyLabelsChecker
 
 	scheduler *scheduler.ReplicaScheduler
+
+	// missingReservationsLock guards missingReservations, which records since
+	// when the replica of a reservation has been missing from the replica
+	// cache, keyed by disk UUID and then by reservation key.
+	missingReservationsLock sync.Mutex
+	missingReservations     map[string]map[string]time.Time
+	// nowHandler is replaceable for unit tests.
+	nowHandler func() time.Time
 }
 
 type TopologyLabelsChecker func(kubeClient clientset.Interface, vers string) (bool, error)
@@ -106,6 +119,9 @@ func NewNodeController(
 		topologyLabelsChecker: util.IsKubernetesVersionAtLeast,
 
 		snapshotChangeEventQueue: workqueue.NewTyped[any](),
+
+		missingReservations: map[string]map[string]time.Time{},
+		nowHandler:          time.Now,
 	}
 
 	nc.scheduler = scheduler.NewReplicaScheduler(ds)
@@ -952,6 +968,8 @@ func (nc *NodeController) updateDiskStatusSchedulableCondition(node *longhorn.No
 		return err
 	}
 
+	reconciledDiskUUIDs := map[string]struct{}{}
+
 	for diskName, disk := range node.Spec.Disks {
 		diskStatus := diskStatusMap[diskName]
 
@@ -991,6 +1009,10 @@ func (nc *NodeController) updateDiskStatusSchedulableCondition(node *longhorn.No
 			scheduledBackingImage := map[string]int64{}
 			storageScheduled := int64(0)
 			for _, replica := range replicas {
+				// Count the replica even if the repair below fails. Otherwise
+				// the written StorageScheduled would be too low.
+				storageScheduled += replica.Spec.VolumeSize
+				scheduledReplica[replica.Name] = replica.Spec.VolumeSize
 				if replica.Spec.NodeID != node.Name || replica.Spec.DiskPath != disk.Path {
 					replica.Spec.NodeID = node.Name
 					replica.Spec.DiskPath = disk.Path
@@ -1000,8 +1022,6 @@ func (nc *NodeController) updateDiskStatusSchedulableCondition(node *longhorn.No
 						continue
 					}
 				}
-				storageScheduled += replica.Spec.VolumeSize
-				scheduledReplica[replica.Name] = replica.Spec.VolumeSize
 			}
 
 			for _, backingImage := range backingImages {
@@ -1023,9 +1043,14 @@ func (nc *NodeController) updateDiskStatusSchedulableCondition(node *longhorn.No
 				storageScheduled += shard.Spec.Size
 			}
 
+			reservedStorage, unconfirmedStorage := nc.reconcileDiskReservedStorage(diskStatus, scheduledReplica)
+			reconciledDiskUUIDs[diskStatus.DiskUUID] = struct{}{}
+			storageScheduled += unconfirmedStorage
+
 			diskStatus.StorageScheduled = storageScheduled
 			diskStatus.ScheduledReplica = scheduledReplica
 			diskStatus.ScheduledBackingImage = scheduledBackingImage
+			diskStatus.ReservedStorage = reservedStorage
 
 			// check disk pressure
 			info, err := nc.scheduler.GetDiskSchedulingInfo(disk, diskStatus)
@@ -1051,7 +1076,97 @@ func (nc *NodeController) updateDiskStatusSchedulableCondition(node *longhorn.No
 		diskStatusMap[diskName] = diskStatus
 	}
 
+	nc.pruneMissingReservations(reconciledDiskUUIDs)
+
 	return nil
+}
+
+// reconcileDiskReservedStorage drops the reservations whose replicas are
+// confirmed on the disk, placed on another disk, or deleted. It returns the
+// remaining reservations and their bytes not yet confirmed, which must stay
+// counted in StorageScheduled. When in doubt a reservation is kept, because a
+// leftover reservation can only over-count.
+func (nc *NodeController) reconcileDiskReservedStorage(diskStatus *longhorn.DiskStatus, scheduledReplica map[string]int64) (map[string]int64, int64) {
+	nc.missingReservationsLock.Lock()
+	defer nc.missingReservationsLock.Unlock()
+
+	if len(diskStatus.ReservedStorage) == 0 {
+		delete(nc.missingReservations, diskStatus.DiskUUID)
+		return nil, 0
+	}
+
+	now := time.Now()
+	if nc.nowHandler != nil {
+		now = nc.nowHandler()
+	}
+	lastMissing := nc.missingReservations[diskStatus.DiskUUID]
+	missing := map[string]time.Time{}
+
+	reservedStorage := map[string]int64{}
+	unconfirmedStorage := int64(0)
+	for key, size := range diskStatus.ReservedStorage {
+		replicaName, isReplica := strings.CutPrefix(key, types.ReservedStorageKeyPrefixReplica)
+		if !isReplica {
+			// Unknown kinds are kept and counted until their owner reconciles them.
+			reservedStorage[key] = size
+			unconfirmedStorage += size
+			continue
+		}
+		if scheduledReplica[replicaName] >= size {
+			continue
+		}
+		replica, err := nc.ds.GetReplicaRO(replicaName)
+		switch {
+		case err == nil:
+			if replica.Spec.DiskID != "" && replica.Spec.DiskID != diskStatus.DiskUUID {
+				continue
+			}
+		case datastore.ErrorIsNotFound(err):
+			// A replica is created before it is reserved, so a replica that is
+			// missing from the cache for long enough has been deleted. The
+			// grace period covers a replica cache that lags the Node cache.
+			missingSince, ok := lastMissing[key]
+			if !ok {
+				missingSince = now
+			}
+			// Keep the record until the reservation is gone, in case this
+			// status write fails.
+			missing[key] = missingSince
+			if now.Sub(missingSince) >= reservationMissingReplicaGracePeriod {
+				continue
+			}
+		default:
+			nc.logger.WithError(err).Warnf("Failed to get replica %v, keeping its reservation on disk %v", replicaName, diskStatus.DiskUUID)
+		}
+		reservedStorage[key] = size
+		unconfirmedStorage += max(0, size-scheduledReplica[replicaName])
+	}
+
+	if len(missing) > 0 {
+		if nc.missingReservations == nil {
+			nc.missingReservations = map[string]map[string]time.Time{}
+		}
+		nc.missingReservations[diskStatus.DiskUUID] = missing
+	} else {
+		delete(nc.missingReservations, diskStatus.DiskUUID)
+	}
+
+	if len(reservedStorage) == 0 {
+		return nil, 0
+	}
+	return reservedStorage, unconfirmedStorage
+}
+
+// pruneMissingReservations forgets the disks whose reservations were not
+// reconciled in this sync, e.g. removed or NotReady disks.
+func (nc *NodeController) pruneMissingReservations(reconciledDiskUUIDs map[string]struct{}) {
+	nc.missingReservationsLock.Lock()
+	defer nc.missingReservationsLock.Unlock()
+	for diskUUID := range nc.missingReservations {
+		if _, ok := reconciledDiskUUIDs[diskUUID]; !ok {
+			delete(nc.missingReservations, diskUUID)
+		}
+	}
 }
 
 func (nc *NodeController) syncNodeStatus(pod *corev1.Pod, node *longhorn.Node) error {
