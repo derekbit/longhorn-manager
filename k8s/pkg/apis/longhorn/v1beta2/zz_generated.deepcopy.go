@@ -1046,6 +1046,13 @@ func (in *DiskStatus) DeepCopyInto(out *DiskStatus) {
 		}
 	}
 	in.HealthDataLastCollectedAt.DeepCopyInto(&out.HealthDataLastCollectedAt)
+	if in.ReservedStorage != nil {
+		in, out := &in.ReservedStorage, &out.ReservedStorage
+		*out = make(map[string]int64, len(*in))
+		for key, val := range *in {
+			(*out)[key] = val
+		}
+	}
 	return
 }
 

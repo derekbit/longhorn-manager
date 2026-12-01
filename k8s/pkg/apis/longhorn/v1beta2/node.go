@@ -215,6 +215,15 @@ type DiskStatus struct {
 	HealthData map[string]HealthData `json:"healthData,omitempty"`
 	// +optional
 	HealthDataLastCollectedAt metav1.Time `json:"healthDataLastCollectedAt,omitempty"`
+	// ReservedStorage records scheduling reservations that are committed but
+	// not yet confirmed by the node controller.
+	// Key: "replica/<replica name>". Value: reserved size in bytes.
+	// Keys with any other prefix are reserved for future consumers. They are
+	// kept and fully counted until their owner reconciles them.
+	// These bytes are already included in StorageScheduled.
+	// +optional
+	// +nullable
+	ReservedStorage map[string]int64 `json:"reservedStorage,omitempty"`
 }
 
 // NodeSpec defines the desired state of the Longhorn node

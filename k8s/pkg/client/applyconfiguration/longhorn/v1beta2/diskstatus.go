@@ -41,6 +41,13 @@ type DiskStatusApplyConfiguration struct {
 	InstanceManagerName       *string                                 `json:"instanceManagerName,omitempty"`
 	HealthData                map[string]HealthDataApplyConfiguration `json:"healthData,omitempty"`
 	HealthDataLastCollectedAt *v1.Time                                `json:"healthDataLastCollectedAt,omitempty"`
+	// ReservedStorage records scheduling reservations that are committed but
+	// not yet confirmed by the node controller.
+	// Key: "replica/<replica name>". Value: reserved size in bytes.
+	// Keys with any other prefix are reserved for future consumers. They are
+	// kept and fully counted until their owner reconciles them.
+	// These bytes are already included in StorageScheduled.
+	ReservedStorage map[string]int64 `json:"reservedStorage,omitempty"`
 }
 
 // DiskStatusApplyConfiguration constructs a declarative configuration of the DiskStatus type for use with
@@ -189,5 +196,19 @@ func (b *DiskStatusApplyConfiguration) WithHealthData(entries map[string]HealthD
 // If called multiple times, the HealthDataLastCollectedAt field is set to the value of the last call.
 func (b *DiskStatusApplyConfiguration) WithHealthDataLastCollectedAt(value v1.Time) *DiskStatusApplyConfiguration {
 	b.HealthDataLastCollectedAt = &value
+	return b
+}
+
+// WithReservedStorage puts the entries into the ReservedStorage field in the declarative configuration
+// and returns the receiver, so that objects can be build by chaining "With" function invocations.
+// If called multiple times, the entries provided by each call will be put on the ReservedStorage field,
+// overwriting an existing map entries in ReservedStorage field with the same key.
+func (b *DiskStatusApplyConfiguration) WithReservedStorage(entries map[string]int64) *DiskStatusApplyConfiguration {
+	if b.ReservedStorage == nil && len(entries) > 0 {
+		b.ReservedStorage = make(map[string]int64, len(entries))
+	}
+	for k, v := range entries {
+		b.ReservedStorage[k] = v
+	}
 	return b
 }
