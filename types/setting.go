@@ -1527,7 +1527,7 @@ var (
 	SettingDefinitionEngineReplicaTimeout = SettingDefinition{
 		DisplayName: "Engine Replica Timeout",
 		Description: "The time in seconds will wait for a response from a replica before marking it as failed. Values between 8 and 30 are allowed. The engine replica timeout is only in effect while there are I/O requests outstanding.\n\n" +
-			"This setting only applies to additional replicas. A V1 engine marks the last active replica as failed only after twice the configured number of seconds (timeout value x 2) have passed. This behavior is intended to balance volume responsiveness with volume availability.\n\n" +
+			"This setting only applies to additional replicas. A V1 or V2 engine marks the last active replica as failed only after twice the configured number of seconds (timeout value x 2) have passed. This behavior is intended to balance volume responsiveness with volume availability.\n\n" +
 			"- The engine can quickly (after the configured timeout) ignore individual replicas that become unresponsive in favor of other available ones. This ensures future I/O will not be held up. \n\n" +
 			"- The engine waits on the last replica (until twice the configured timeout) to prevent unnecessarily crashing as a result of having no available backends. \n\n",
 		Category:           SettingCategoryGeneral,

@@ -523,6 +523,9 @@ func (c *InstanceManagerClient) EngineInstanceCreate(req *EngineInstanceCreateRe
 			TargetAddress:     req.TargetAddress,
 			SalvageRequested:  req.Engine.Spec.SalvageRequested,
 			SnapshotMaxCount:  req.Engine.Spec.SnapshotMaxCount,
+
+			// A v1 engine gets the timeout from the binary arguments.
+			EngineReplicaTimeout: req.EngineReplicaTimeout,
 		},
 	})
 
