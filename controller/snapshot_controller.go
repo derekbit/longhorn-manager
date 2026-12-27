@@ -3,7 +3,9 @@ package controller
 import (
 	"fmt"
 	"reflect"
+	"sort"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/cockroachdb/errors"
@@ -463,6 +465,22 @@ func (sc *SnapshotController) reconcile(snapshotName string) (err error) {
 			return nil
 		}
 
+		// A clone that has not finished copying still reads this snapshot. Once the snapshot is gone
+		// (deleted at once by the v2 data engine, purged by the v1 data engine), every retry of the
+		// clone fails.
+		cloningVolumes, err := sc.listVolumesCloningFromSnapshot(snapshot)
+		if err != nil {
+			return err
+		}
+		if len(cloningVolumes) > 0 {
+			snapshot.Status.Error = fmt.Sprintf("snapshot deletion delayed: volume(s) %v have not finished cloning from it", cloningVolumes)
+			sc.enqueueSnapshotAfter(snapshot, 10*time.Second)
+			return nil
+		}
+		if strings.HasPrefix(snapshot.Status.Error, "snapshot deletion delayed") {
+			snapshot.Status.Error = ""
+		}
+
 		defer func() {
 			engine, err = sc.ds.GetEngineRO(engine.Name)
 			if err != nil {
@@ -774,6 +792,36 @@ func syncSnapshotWithSnapshotInfo(logger logrus.FieldLogger, snap *longhorn.Snap
 		snap.Status.Error = ""
 	}
 	return nil
+}
+
+// listVolumesCloningFromSnapshot returns the names of the volumes that still have to copy data from
+// the snapshot: clone targets that have not completed the copy and can still start or retry it.
+func (sc *SnapshotController) listVolumesCloningFromSnapshot(snapshot *longhorn.Snapshot) ([]string, error) {
+	volumes, err := sc.ds.ListCloneVolumesBySourceVolumeRO(snapshot.Spec.Volume)
+	if err != nil {
+		return nil, errors.Wrapf(err, "failed to list the volumes cloning from snapshot %v", snapshot.Name)
+	}
+
+	names := []string{}
+	for _, v := range volumes {
+		if !v.DeletionTimestamp.IsZero() || !isCloneTargetNotCompletedAndNotCopyCompleted(v) {
+			continue
+		}
+		// A clone from a volume takes its own snapshot and records it in the clone status.
+		snapshotName := types.GetSnapshotName(v.Spec.DataSource)
+		if snapshotName == "" {
+			snapshotName = v.Status.CloneStatus.Snapshot
+		}
+		if snapshotName != snapshot.Name {
+			continue
+		}
+		if v.Status.CloneStatus.State == longhorn.VolumeCloneStateFailed && v.Status.CloneStatus.AttemptCount >= maxCloneRetry {
+			continue
+		}
+		names = append(names, v.Name)
+	}
+	sort.Strings(names)
+	return names, nil
 }
 
 func (sc *SnapshotController) getTheOnlyEngineCRforSnapshotRO(snapshot *longhorn.Snapshot) (*longhorn.Engine, error) {

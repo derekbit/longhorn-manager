@@ -506,3 +506,77 @@ func TestSnapshotControllerWarnIfHookPolicyBypassed(t *testing.T) {
 		assert.Empty(t, f.events())
 	})
 }
+
+// TestSnapshotDeletionDelayedForCloningVolume verifies that a snapshot is not
+// deleted while a clone still has to copy data from it.
+func (s *TestSuite) TestSnapshotDeletionDelayedForCloningVolume(c *C) {
+	f := newSnapshotControllerFixture(c)
+
+	vol := f.seedVolume(c)
+	engine := newEngineForVolume(vol)
+	engine.Status.CurrentImage = engine.Spec.Image
+	engine, err := f.lhClient.LonghornV1beta2().Engines(TestNamespace).Create(context.TODO(), engine, metav1.CreateOptions{})
+	c.Assert(err, IsNil)
+	c.Assert(f.engineIndexer.Add(engine), IsNil)
+	snap := f.seedSnapshotForDeletion(c, TestTimeNow)
+	f.seedVAWithTicket(c, snap.Name)
+
+	fromSnapshot := longhorn.VolumeDataSource(fmt.Sprintf("snap://%s/%s", vol.Name, snap.Name))
+	fromVolume := longhorn.VolumeDataSource(fmt.Sprintf("vol://%s", vol.Name))
+	now := metav1.Now()
+
+	testCases := []struct {
+		name          string
+		dataSource    longhorn.VolumeDataSource
+		cloneStatus   longhorn.VolumeCloneStatus
+		deleting      bool
+		expectDelayed bool
+	}{
+		{name: "clone not started", dataSource: fromSnapshot, expectDelayed: true},
+		{name: "clone initiated", dataSource: fromSnapshot, cloneStatus: longhorn.VolumeCloneStatus{State: longhorn.VolumeCloneStateInitiated}, expectDelayed: true},
+		{name: "clone failed and will retry", dataSource: fromSnapshot, cloneStatus: longhorn.VolumeCloneStatus{State: longhorn.VolumeCloneStateFailed, AttemptCount: 1}, expectDelayed: true},
+		{name: "clone failed and out of retries", dataSource: fromSnapshot, cloneStatus: longhorn.VolumeCloneStatus{State: longhorn.VolumeCloneStateFailed, AttemptCount: maxCloneRetry}},
+		{name: "copy completed", dataSource: fromSnapshot, cloneStatus: longhorn.VolumeCloneStatus{State: longhorn.VolumeCloneStateCopyCompletedAwaitingHealthy}},
+		{name: "clone completed", dataSource: fromSnapshot, cloneStatus: longhorn.VolumeCloneStatus{State: longhorn.VolumeCloneStateCompleted}},
+		{name: "clone volume being deleted", dataSource: fromSnapshot, deleting: true},
+		{name: "clone from another snapshot", dataSource: longhorn.VolumeDataSource(fmt.Sprintf("snap://%s/other", vol.Name))},
+		{name: "clone from another volume", dataSource: longhorn.VolumeDataSource(fmt.Sprintf("snap://other/%s", snap.Name))},
+		{name: "clone from volume using this snapshot", dataSource: fromVolume, cloneStatus: longhorn.VolumeCloneStatus{State: longhorn.VolumeCloneStateInitiated, Snapshot: snap.Name}, expectDelayed: true},
+		{name: "clone from volume using another snapshot", dataSource: fromVolume, cloneStatus: longhorn.VolumeCloneStatus{State: longhorn.VolumeCloneStateInitiated, Snapshot: "other"}},
+		{name: "not a clone"},
+	}
+	for _, tc := range testCases {
+		c.Log(tc.name)
+
+		clone := newVolume("clone", 1)
+		clone.Namespace = TestNamespace
+		clone.Spec.DataSource = tc.dataSource
+		// The volume mutator stamps this label on every clone target.
+		if srcVolName := types.GetVolumeName(tc.dataSource); srcVolName != "" {
+			clone.Labels = types.GetCloneSourceVolumeLabel(srcVolName)
+		}
+		clone.Status.CloneStatus = tc.cloneStatus
+		if tc.deleting {
+			clone.DeletionTimestamp = &now
+		}
+		c.Assert(f.volumeIndexer.Add(clone), IsNil)
+
+		err := f.sc.syncHandler(getKey(snap, c))
+		retSnap, getErr := f.lhClient.LonghornV1beta2().Snapshots(TestNamespace).Get(context.TODO(), snap.Name, metav1.GetOptions{})
+		c.Assert(getErr, IsNil)
+		c.Assert(util.FinalizerExists(longhorn.SchemeGroupVersion.Group, retSnap), Equals, true)
+		if tc.expectDelayed {
+			c.Assert(err, IsNil)
+			c.Assert(retSnap.Status.Error, Equals, "snapshot deletion delayed: volume(s) [clone] have not finished cloning from it")
+		} else {
+			// The deletion goes on and stops at the engine, which is not running in this test.
+			c.Assert(err, ErrorMatches, ".*is not running.*")
+		}
+
+		c.Assert(f.volumeIndexer.Delete(clone), IsNil)
+		retSnap.Status.Error = ""
+		retSnap, err = f.lhClient.LonghornV1beta2().Snapshots(TestNamespace).UpdateStatus(context.TODO(), retSnap, metav1.UpdateOptions{})
+		c.Assert(err, IsNil)
+		c.Assert(f.snapshotIndexer.Update(retSnap), IsNil)
+	}
+}
